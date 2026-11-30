@@ -23,19 +23,29 @@ pub struct NamedMutex {
 }
 
 /// Held while the bus is ours. Released on drop, on the thread that took it (a Windows mutex is
-/// owned by a thread, which is also what excludes this process's other polling threads).
+/// owned by a thread, which is also what excludes this process's other polling threads). Not
+/// `Send`, so it cannot be dropped anywhere else: ReleaseMutex from another thread fails, and the
+/// bus would stay held until the taking thread ended.
 pub struct Guard<'a> {
     #[allow(dead_code)]
     mutex: &'a NamedMutex,
+    _thread_bound: std::marker::PhantomData<*const ()>,
 }
 
 impl NamedMutex {
     #[cfg(windows)]
     fn create(name: &'static str) -> Self {
-        use windows_sys::Win32::System::Threading::CreateMutexW;
+        use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: a plain named-mutex create; a null handle is checked at lock time.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) } as usize;
+        let mut handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) } as usize;
+        if handle == 0 {
+            // It exists, made by a service running as SYSTEM whose default DACL gives
+            // administrators read and synchronize but not the full access CreateMutexW asks for
+            // (LibreHardwareMonitor opens it the same way). Waiting and releasing need only this.
+            // SAFETY: as above; a null handle is still checked at lock time.
+            handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide.as_ptr()) } as usize;
+        }
         Self { handle, name }
     }
 
@@ -56,9 +66,11 @@ impl NamedMutex {
         if self.handle == 0 {
             return None;
         }
-        // SAFETY: the handle came from CreateMutexW and is never closed.
+        // SAFETY: the handle came from CreateMutexW, or OpenMutexW with SYNCHRONIZE, which is all a
+        // wait needs, and is never closed.
         let result = unsafe { WaitForSingleObject(self.handle as _, timeout_ms) };
-        (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED).then_some(Guard { mutex: self })
+        (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED)
+            .then_some(Guard { mutex: self, _thread_bound: std::marker::PhantomData })
     }
 
     #[cfg(not(windows))]

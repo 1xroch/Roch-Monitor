@@ -260,8 +260,12 @@ impl CpuMsr {
                 threads.len(),
                 if tjmax.is_finite() { format!("{tjmax:.0} °C") } else { "unread".into() },
             ),
+            // Checked on the X870 bench's Ryzen 7 9850X3D, idle: each core's two thread clocks
+            // summed to its PM-table C0 residency times its clock (375 MHz against 386 on the busiest
+            // core, 66-122 against 80-165 on the rest), and the core powers came to 4.1 W under the
+            // 14.0 W the VDDCR_VDD rail carried for cores, L3 and all.
             _ => format!(
-                "PawnIO AMDFamily17: {} cores, {} threads; effective clocks and core power (not yet checked on AMD hardware).",
+                "PawnIO AMDFamily17: {} cores, {} threads; effective clocks and core power.",
                 cores.len(),
                 threads.len()
             ),

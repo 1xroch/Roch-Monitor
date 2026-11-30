@@ -40,6 +40,8 @@ pub fn y_range(values: impl Iterator<Item = f32>) -> Option<(f32, f32)> {
 
 /// Draw every chart into the space given. Returns the keys whose remove button was clicked.
 pub fn draw(ui: &mut Ui, series: &[Series], now: f32, window: f32, p: &Palette) -> Vec<String> {
+    // Time is divided by the window below; a zero one would put every point at infinity.
+    let window = window.max(1.0);
     let mut removed = Vec::new();
     let mut units: Vec<&str> = Vec::new();
     for s in series {

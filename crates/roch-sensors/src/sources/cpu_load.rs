@@ -4,8 +4,11 @@
 //! Roch Viewer measured were useless (CallNtPowerInformation reports the nominal clock for every
 //! core) or slow (WMI, 452 ms a query). These are averages over the interval rather than an
 //! instantaneous ratio, which is why they read a little under HWiNFO, and the rows are named for
-//! what they are. With PawnIO installed the `msr` source reads the real ratios and APERF, and
-//! these clock rows stand aside; the usage rows stay, since only the counters have them.
+//! what they are. With PawnIO installed the `msr` source reads APERF, and the effective clock rows
+//! stand aside; the usage rows stay, since only the counters have them. The Core Clock rows stand
+//! aside on Intel, where the MSRs give each core's ratio too, and on AMD only when the SMU's PM
+//! table gives each core's clock: the AMD MSRs give no ratio, and without the table (a dual-CCD
+//! part, a Ryzen 7000 or 5000) these are the only core clocks there are.
 //!
 //!   Core Clock (avg)       nominal × "% Processor Performance": what the busy cores ran at.
 //!   Core Effective Clock   nominal × "% Processor Utility": the same scale with idle counted,
@@ -14,8 +17,12 @@
 //!
 //! Each has one child row per logical processor, folded under it.
 
+use std::time::{Duration, Instant};
+
 use crate::engine::{Batch, Source};
+use crate::hw::cpuid::Vendor;
 use crate::model::{DeviceInfo, Group, SensorInfo};
+use crate::sources::amd_smu;
 use crate::sources::intel_mchbar::cpu_device;
 use crate::system::SystemInfo;
 use crate::win::pdh::{Query, instance_order};
@@ -33,12 +40,38 @@ pub struct CpuLoad {
     query: Query,
     device: DeviceInfo,
     sys: SystemInfo,
-    /// Whether to show the clock rows: not when the per-core MSRs are being read instead.
-    clocks: bool,
+    /// Whether the per-core MSRs are being read, which give the effective clocks (see [`clock_rows`]).
+    msr: bool,
+    /// The SMU PM table's answer to whether it gives each core's clock, once there is one, and
+    /// kept from then on so rows do not come and go.
+    pm_core_clocks: Option<bool>,
+    started: Instant,
+}
+
+/// How long the Core Clock rows wait for the SMU's detection before taking its answer as "no". Its
+/// runs are bounded (three attempts a transport, a second each, 0.75 s apart, and two transports),
+/// so this is for a driver call that never comes back, after which these rows are better than none.
+const PM_TABLE_WAIT: Duration = Duration::from_secs(15);
+
+/// The PM table's answer once detection has given one, or "no" once it has been waited on for
+/// longer than [`PM_TABLE_WAIT`].
+fn pm_answer(detected: Option<bool>, waited: Duration) -> Option<bool> {
+    detected.or_else(|| (waited > PM_TABLE_WAIT).then_some(false))
+}
+
+/// (the Core Clock rows, the effective clock rows): which of this source's clocks to show, given
+/// whether the per-core MSRs are read and, on AMD, whether the PM table gives each core's clock
+/// (`None` while that is still being found out, when the rows wait rather than appear and vanish).
+pub fn clock_rows(msr: bool, vendor: Vendor, pm_core_clocks: Option<bool>) -> (bool, bool) {
+    match (msr, vendor) {
+        (false, _) => (true, true),
+        (true, Vendor::Amd) => (pm_core_clocks == Some(false), false),
+        (true, _) => (false, false),
+    }
 }
 
 impl CpuLoad {
-    pub fn detect(sys: &SystemInfo, out: &mut Batch, clocks: bool) -> Option<CpuLoad> {
+    pub fn detect(sys: &SystemInfo, out: &mut Batch, msr: bool) -> Option<CpuLoad> {
         // "Processor Information" rather than "Processor": the older object does not break out
         // processor groups and reports nothing useful past 64 threads.
         let Some(mut query) = Query::open(&[
@@ -52,7 +85,14 @@ impl CpuLoad {
         };
         // The first collection is only a baseline for the rate counters.
         query.collect();
-        Some(CpuLoad { query, device: cpu_device(sys), sys: sys.clone(), clocks })
+        Some(CpuLoad {
+            query,
+            device: cpu_device(sys),
+            sys: sys.clone(),
+            msr,
+            pm_core_clocks: None,
+            started: Instant::now(),
+        })
     }
 
     fn label(&self, instance: &str, position: usize) -> String {
@@ -91,29 +131,32 @@ impl Source for CpuLoad {
         }
         let time = self.query.array(TIME);
         let nominal = self.query.instance(FREQUENCY, "_Total").filter(|&f| f > 0.0 && f < 100_000.0);
-        out.status(if self.clocks {
-            format!(
-                "Performance counters: {} logical processors, nominal {}.",
-                per_thread(time.clone()).len(),
-                nominal.map_or("unknown".into(), |f| format!("{f:.0} MHz"))
-            )
-        } else {
-            format!(
-                "Performance counters: usage of {} logical processors; clocks from the MSRs instead.",
-                per_thread(time.clone()).len()
-            )
+        if self.pm_core_clocks.is_none() {
+            self.pm_core_clocks = pm_answer(amd_smu::core_clocks(), self.started.elapsed());
+        }
+        let (clocks, effective) = clock_rows(self.msr, self.sys.vendor(), self.pm_core_clocks);
+        let waiting = self.msr && self.sys.vendor() == Vendor::Amd && self.pm_core_clocks.is_none();
+        let count = per_thread(time.clone()).len();
+        let nominal_text = nominal.map_or("unknown".into(), |f| format!("{f:.0} MHz"));
+        out.status(match (clocks, effective) {
+            (true, true) => format!("Performance counters: {count} logical processors, nominal {nominal_text}."),
+            (true, false) => format!(
+                "Performance counters: usage and core clocks of {count} logical processors, nominal {nominal_text}; effective clocks from the MSRs instead."
+            ),
+            _ if waiting => format!(
+                "Performance counters: usage of {count} logical processors; core clocks wait on the SMU PM table, effective clocks from the MSRs."
+            ),
+            _ => format!("Performance counters: usage of {count} logical processors; clocks from the MSRs instead."),
         });
 
-        if self.clocks {
+        let clock = |pct: f64| -> f64 {
+            match nominal {
+                Some(n) if (0.0..=MAX_PERCENT).contains(&pct) => n * pct / 100.0,
+                _ => f64::NAN,
+            }
+        };
+        if clocks {
             let performance = self.query.array(PERFORMANCE);
-            let utility = self.query.array(UTILITY);
-            let clock = |pct: f64| -> f64 {
-                match nominal {
-                    Some(n) if (0.0..=MAX_PERCENT).contains(&pct) => n * pct / 100.0,
-                    _ => f64::NAN,
-                }
-            };
-
             let avg = SensorInfo::new(CPU, "clk/avg", Group::Clocks, "Core Clock (avg)", "MHz", 0)
                 .source("nominal × \\Processor Information(_Total)\\% Processor Performance");
             out.put(&avg, total(&performance).map_or(f64::NAN, clock));
@@ -137,7 +180,9 @@ impl Source for CpuLoad {
                     .source("the fastest logical processor over the interval"),
                 max,
             );
-
+        }
+        if effective {
+            let utility = self.query.array(UTILITY);
             let eff = SensorInfo::new(CPU, "clk/effective", Group::Clocks, "Core Effective Clock", "MHz", 0)
                 .source("nominal × \\Processor Information(_Total)\\% Processor Utility (idle counted)");
             out.put(&eff, total(&utility).map_or(f64::NAN, clock));
@@ -193,5 +238,32 @@ mod tests {
         assert_eq!(total(&rows), Some(5.0));
         let t = per_thread(rows);
         assert_eq!(t.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["0,2", "0,10"]);
+    }
+
+    #[test]
+    fn amd_keeps_its_core_clocks_when_the_pm_table_has_none() {
+        // Without PawnIO the counters give every clock.
+        assert_eq!(clock_rows(false, Vendor::Amd, None), (true, true));
+        assert_eq!(clock_rows(false, Vendor::Intel, None), (true, true));
+        // Intel's MSRs give each core's ratio and APERF: both stand aside.
+        assert_eq!(clock_rows(true, Vendor::Intel, None), (false, false));
+        // AMD's give APERF only. A single-CCD Ryzen 9000's PM table has each core's clock...
+        assert_eq!(clock_rows(true, Vendor::Amd, Some(true)), (false, false));
+        // ...a dual-CCD part's, a Ryzen 7000's or 5000's does not, and these are all there is.
+        assert_eq!(clock_rows(true, Vendor::Amd, Some(false)), (true, false));
+        // Not known yet: wait rather than show rows that would then go blank.
+        assert_eq!(clock_rows(true, Vendor::Amd, None), (false, false));
+    }
+
+    #[test]
+    fn a_detection_that_never_answers_is_not_waited_on_for_ever() {
+        let soon = Duration::from_secs(2);
+        let late = PM_TABLE_WAIT + Duration::from_secs(1);
+        assert_eq!(pm_answer(None, soon), None, "still detecting: wait");
+        assert_eq!(pm_answer(Some(true), soon), Some(true));
+        assert_eq!(pm_answer(Some(true), late), Some(true), "an answer always wins");
+        // A hung detection: the Core Clock rows come back.
+        assert_eq!(pm_answer(None, late), Some(false));
+        assert_eq!(clock_rows(true, Vendor::Amd, pm_answer(None, late)), (true, false));
     }
 }

@@ -195,4 +195,12 @@ mod tests {
         assert_eq!(options(&v(&["--driver", "inpoutx64"])).driver, Driver::InpOut);
         assert!(driver(&v(&["--driver", "winring0"])).unwrap_err().contains("winring0"));
     }
+
+    #[test]
+    fn the_manifest_carries_the_package_version() {
+        // The exe's VERSIONINFO follows Cargo.toml by itself; the manifest's identity does not.
+        let manifest = include_str!("../assets/app.manifest");
+        let wanted = format!("<assemblyIdentity version=\"{}.0\" name=\"RochMonitor\"/>", env!("CARGO_PKG_VERSION"));
+        assert!(manifest.contains(&wanted), "bump assets/app.manifest to {wanted}");
+    }
 }

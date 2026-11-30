@@ -270,9 +270,18 @@ impl MonitorApp {
     }
 
     /// Readings for the tooltip when none have been put in the tray: the temperatures and the power
-    /// a glance at the tray is usually for.
-    const TRAY_DEFAULTS: [&'static str; 5] =
-        ["cpu/temp/package", "cpu/temp/coremax", "cpu/power/package", "gpu0/temp", "gpu0/power/board"];
+    /// a glance at the tray is usually for, the first four this machine has. Intel's come from the
+    /// MSRs and MCHBAR; AMD's, Tctl and PPT, from the SMU's PM table, since a Ryzen has neither a
+    /// package temperature nor a package power row.
+    const TRAY_DEFAULTS: [&'static str; 7] = [
+        "cpu/temp/package",
+        "cpu/temp/coremax",
+        "cpu/temp/tctl",
+        "cpu/power/package",
+        "cpu/power/ppt",
+        "gpu0/temp",
+        "gpu0/power/board",
+    ];
 
     /// The Roch icon's tooltip and the value icons, from the latest readings.
     pub(crate) fn tray_contents(&self) -> (String, Vec<TrayValue>) {
@@ -1033,6 +1042,14 @@ impl MonitorApp {
             self.changed();
             ctx.request_repaint();
         }
+        // What the tray shows changed: redraw it now rather than at the next poll, which can be ten
+        // seconds off.
+        if self.settings.tray_sensors != before.tray_sensors
+            || self.settings.tray_icons != before.tray_icons
+            || self.settings.appearance.dark != before.appearance.dark
+        {
+            self.tray_revision = u64::MAX;
+        }
         if !self.settings_window.open {
             // Closed this frame: write now rather than after the settle delay.
             self.save_settings();
@@ -1747,6 +1764,46 @@ mod tray_tests {
         // Choosing a sensor again takes it out of the tray.
         h.app.apply(&ctx, Action::Tray("board/fan/cpu".into()));
         assert_eq!(h.app.settings.tray_sensors, vec!["cpu/temp/max"]);
+    }
+
+    #[test]
+    fn a_ryzen_s_tooltip_has_its_cpu_readings_by_default() {
+        use roch_sensors::engine::{Batch, Source};
+        use roch_sensors::model::{DeviceInfo, Group, SensorInfo};
+
+        // What the SMU's PM table gives a Ryzen in place of Intel's package rows.
+        struct Ryzen;
+        impl Source for Ryzen {
+            fn name(&self) -> &str {
+                "ryzen"
+            }
+            fn poll(&mut self, out: &mut Batch) {
+                out.device(DeviceInfo::new("cpu", DeviceKind::Cpu, "AMD Ryzen 7 9850X3D"));
+                out.put(&SensorInfo::new("cpu", "temp/tctl", Group::Temperatures, "CPU (Tctl)", "°C", 1), 42.0);
+                out.put(&SensorInfo::new("cpu", "power/ppt", Group::Power, "PPT", "W", 1), 38.0);
+            }
+        }
+        let engine = Engine::start(
+            vec![("ryzen".into(), Box::new(|_: &mut Batch| Some(Box::new(Ryzen) as Box<dyn Source>)))],
+            MIN_INTERVAL_MS,
+            64,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.lock().sensors.len() < 2 {
+            assert!(Instant::now() < deadline, "the fixture never reported");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let app = MonitorApp::with_engine(
+            SystemInfo::default(),
+            Settings::default(),
+            Options::default(),
+            engine,
+            None,
+            false,
+        );
+        let (tooltip, _) = app.tray_contents();
+        assert!(tooltip.contains("Tctl): 42.0 °C"), "{tooltip}");
+        assert!(tooltip.contains("PPT: 38.0 W"), "{tooltip}");
     }
 
     #[test]

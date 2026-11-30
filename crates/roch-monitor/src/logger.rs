@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use roch_sensors::engine::Shared;
 use roch_sensors::model::format_plain;
@@ -29,6 +29,15 @@ pub fn default_directory() -> PathBuf {
     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let base = std::env::var_os(home).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("Documents").join("Roch Monitor")
+}
+
+/// When the next row is due: one interval after the last was due, which keeps the rows on their
+/// schedule however long each write takes. A whole interval or more behind (the machine slept,
+/// Modern Standby froze the process, the disk stalled), the schedule starts again from now: one row
+/// for the moment the logger woke, not every missed one written back to back with the same readings.
+fn next_row(due: Instant, interval: Duration, now: Instant) -> Instant {
+    let next = due + interval;
+    if next <= now { now } else { next }
 }
 
 pub fn timestamped_name() -> String {
@@ -93,9 +102,9 @@ impl CsvLogger {
                         break;
                     }
                     rows.fetch_add(1, Ordering::Relaxed);
-                    next += shared.interval();
+                    next = next_row(next, shared.interval(), Instant::now());
                     while !stop.load(Ordering::Relaxed) && Instant::now() < next {
-                        std::thread::sleep((next - Instant::now()).min(std::time::Duration::from_millis(50)));
+                        std::thread::sleep((next - Instant::now()).min(Duration::from_millis(50)));
                     }
                 }
                 let _ = out.flush();
@@ -135,5 +144,18 @@ mod tests {
         assert_eq!(field("CPU: Core Max [°C]"), "CPU: Core Max [°C]");
         assert_eq!(field("A, B"), "\"A, B\"");
         assert_eq!(field("say \"hi\""), "\"say \"\"hi\"\"\"");
+    }
+
+    #[test]
+    fn a_stall_costs_one_row_not_a_burst() {
+        let t0 = Instant::now();
+        let second = Duration::from_secs(1);
+        // On time, or a little late: the schedule holds.
+        assert_eq!(next_row(t0, second, t0 + Duration::from_millis(20)), t0 + second);
+        assert_eq!(next_row(t0, second, t0 + Duration::from_millis(990)), t0 + second);
+        // An hour asleep: the next row is now, and the ones after it a second apart from there.
+        let woke = t0 + Duration::from_secs(3600);
+        assert_eq!(next_row(t0, second, woke), woke);
+        assert_eq!(next_row(woke, second, woke + Duration::from_millis(5)), woke + second);
     }
 }

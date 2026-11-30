@@ -16,12 +16,19 @@ pub struct Interface {
     pub description: String,
     pub in_octets: u64,
     pub out_octets: u64,
-    pub link_mbps: f64,
+    /// `None` where the adapter does not know its speed.
+    pub link_mbps: Option<f64>,
+}
+
+/// A link speed in bits per second as megabits, or `None` for the NDIS_LINK_SPEED_UNKNOWN (all
+/// ones) an adapter reports when it cannot tell, and for zero.
+pub fn link_mbps(bits_per_second: u64) -> Option<f64> {
+    (bits_per_second != 0 && bits_per_second != u64::MAX).then(|| bits_per_second as f64 / 1_000_000.0)
 }
 
 #[cfg(windows)]
 pub fn interfaces() -> Vec<Interface> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     // SAFETY: GetIfTable2 allocates the table; it is read within NumEntries and freed.
     unsafe {
@@ -29,7 +36,10 @@ pub fn interfaces() -> Vec<Interface> {
             return Vec::new();
         }
         let n = (*table).NumEntries as usize;
-        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
+        // The rows run on past the one-element array the struct declares, so they are reached
+        // through a raw pointer to that field: `Table.as_ptr()` would borrow the array, whose
+        // one row is all a pointer derived from it may read.
+        let rows = std::slice::from_raw_parts((&raw const (*table).Table).cast::<MIB_IF_ROW2>(), n);
         let wide = |w: &[u16]| {
             let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
             String::from_utf16_lossy(&w[..end])
@@ -49,7 +59,7 @@ pub fn interfaces() -> Vec<Interface> {
                 description: wide(&r.Description),
                 in_octets: r.InOctets,
                 out_octets: r.OutOctets,
-                link_mbps: r.ReceiveLinkSpeed as f64 / 1_000_000.0,
+                link_mbps: link_mbps(r.ReceiveLinkSpeed),
             });
         }
         FreeMibTable(table as *const _);
@@ -99,10 +109,10 @@ impl Source for Network {
         out.status(format!("Network: {} adapter(s) up, from the interface counters.", list.len()));
         for (n, i) in list.iter().enumerate() {
             let dev = format!("net-{:x}", i.luid);
-            let detail = if i.link_mbps >= 1000.0 {
-                format!("{} · {:.1} Gbps", i.description, i.link_mbps / 1000.0)
-            } else {
-                format!("{} · {:.0} Mbps", i.description, i.link_mbps)
+            let detail = match i.link_mbps {
+                Some(mbps) if mbps >= 1000.0 => format!("{} · {:.1} Gbps", i.description, mbps / 1000.0),
+                Some(mbps) => format!("{} · {:.0} Mbps", i.description, mbps),
+                None => i.description.clone(),
             };
             out.device(DeviceInfo::new(&dev, DeviceKind::Network, i.alias.clone()).detail(detail).order(n as u32));
             let seen = self
@@ -130,12 +140,20 @@ impl Source for Network {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     #[test]
     fn interfaces_are_listed_without_loopback() {
         for i in super::interfaces() {
             assert!(!i.alias.to_lowercase().contains("loopback"));
         }
+    }
+
+    #[test]
+    fn an_unknown_link_speed_is_no_speed() {
+        assert_eq!(super::link_mbps(2_500_000_000), Some(2500.0));
+        assert_eq!(super::link_mbps(u64::MAX), None, "NDIS_LINK_SPEED_UNKNOWN");
+        assert_eq!(super::link_mbps(0), None);
     }
 }

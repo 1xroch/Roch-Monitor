@@ -87,9 +87,14 @@ impl Settings {
         std::fs::read_to_string(path()).ok().and_then(|s| Self::parse(&s)).unwrap_or_default()
     }
 
-    /// Tolerates the byte-order mark Notepad and PowerShell put on a UTF-8 file they have edited.
+    /// Tolerates the byte-order mark Notepad and PowerShell put on a UTF-8 file they have edited,
+    /// and a graph window of zero seconds, which the graphs would divide by.
     pub fn parse(text: &str) -> Option<Settings> {
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+        let mut s: Settings = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+        if s.graph_seconds == 0 {
+            s.graph_seconds = Settings::default().graph_seconds;
+        }
+        Some(s)
     }
 
     pub fn save(&self) {
@@ -138,6 +143,12 @@ mod tests {
     fn a_byte_order_mark_is_not_a_reason_to_forget_everything() {
         let s = Settings::parse("\u{feff}{\"interval_ms\": 2000}").unwrap();
         assert_eq!(s.interval_ms, 2000);
+    }
+
+    #[test]
+    fn a_zero_graph_window_is_not_kept() {
+        let s = Settings::parse("{\"graph_seconds\": 0}").unwrap();
+        assert_eq!(s.graph_seconds, Settings::default().graph_seconds);
     }
 
     #[test]

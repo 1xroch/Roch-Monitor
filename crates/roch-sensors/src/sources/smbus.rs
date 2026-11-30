@@ -1,7 +1,7 @@
 //! The SMBus host controller the DIMMs hang off: Intel's PCH (Roch Viewer's `intel_pch_smbus`) or
 //! AMD's FCH (`fch_smbus`). Both are the PIIX4 register layout; only how the I/O base is found
-//! differs. Intel publishes it in the SMBus function's PCI config space (00:1F.4 BAR4), AMD
-//! through the PMIO index/data ports, and AMD has a second controller 0x20 above the first.
+//! differs. Intel publishes it in the SMBus function's PCI config space (00:1F.4 BAR4), AMD in
+//! the FCH's power-management registers, and AMD has a second controller 0x20 above the first.
 //!
 //! Two ways to the controller. PawnIO's SmbusI801 and SmbusPIIX4 modules, where PawnIO is
 //! installed, find the controller themselves and carry out whole transfers; the I801 module also
@@ -135,16 +135,24 @@ impl Smbus {
         Err(format!("no Intel SMBus controller ({})", reasons.join("; ")))
     }
 
-    /// AMD: the base from PMIO 0x2C/0x2D, falling back to the FCH's well-known 0x0B00 when the read
-    /// did not land (zero or all ones).
-    pub fn amd(io: &'static InpOut) -> Smbus {
-        io.outb(0xCD6, 0x2C);
-        let low = io.inb(0xCD7) as u16;
-        io.outb(0xCD6, 0x2D);
-        let high = io.inb(0xCD7) as u16;
-        let base = ((high << 8) | low) & 0xFFE0;
-        let base = if base == 0 || base == 0xFFE0 { 0x0B00 } else { base };
-        Smbus { backend: Backend::InpOut { io, base }, platform: Platform::AmdFch }
+    /// AMD: identify 00:14.0 as a Zen FCH's SMBus function before anything about it is trusted, then
+    /// take the base from the FCH's power-management register 0x00 through its ACPI MMIO window.
+    ///
+    /// Roch Viewer reads PMIO 0x2C/0x2D through the 0xCD6/0xCD7 index pair, and falls back to
+    /// 0x0B00. That is the SB800's layout: on the FCH every Zen part carries (1022:790B from
+    /// revision 0x49) the base moved to PM 0x00/0x01, as Linux's i2c-piix4 reads it, and 0x2C/0x2D
+    /// are not the base there, so whatever they hold could have pointed the controller's writes at
+    /// unrelated ports. From revision 0x51 the index pair may not be decoded at all, and Linux reads
+    /// PM 0x00 at 0xFED80300 instead, as this does: a physical read, with no index port written and
+    /// so nothing to interleave with another tool's use of it. Any doubt is a refusal, never a
+    /// guessed base. (PawnIO's SmbusPIIX4, which finds the controller itself, puts it at 0x0B00 on
+    /// the X870 bench; this path has not been run there, since PawnIO serves that machine.)
+    pub fn amd(io: &'static InpOut) -> Result<Smbus, String> {
+        let id = pci::read32(0, 0x14, 0, 0x00).ok_or("00:14.0 unreadable")?;
+        let revision = pci::read32(0, 0x14, 0, 0x08).ok_or("00:14.0 unreadable")? as u8;
+        let pm = io.phys_read32(FCH_PM_MMIO).ok_or("the FCH's PM registers unreadable")?;
+        let base = fch_smbus_base(id, revision, pm)?;
+        Ok(Smbus { backend: Backend::InpOut { io, base }, platform: Platform::AmdFch })
     }
 
     /// Through PawnIO: SmbusI801 on Intel, SmbusPIIX4 on AMD. Each module finds and checks the
@@ -305,6 +313,36 @@ pub fn is_writable(address: u8, register: u8) -> bool {
     PMICS.contains(&address) && register == PMIC_ADC_SELECT
 }
 
+/// The FCH's power-management registers in its ACPI MMIO window: PM 0x00-0x03 as one dword.
+pub const FCH_PM_MMIO: u64 = 0xFED8_0300;
+/// 00:14.0's vendor/device dword on every Zen FCH (Linux's PCI_DEVICE_ID_AMD_KERNCZ_SMBUS).
+pub const FCH_SMBUS_ID: u32 = 0x790B_1022;
+/// The first revision whose PM registers are read through MMIO rather than the index pair.
+pub const FCH_MMIO_REVISION: u8 = 0x51;
+
+/// The SMBus base from 00:14.0's id and revision and the PM dword: PM 0x00 bit 4 is the
+/// controller's I/O decode (SmbusAsfIoEn) and PM 0x01 is the base's high byte, as Linux's
+/// i2c-piix4 decodes them on these parts. `Err` names why the controller is not driven.
+pub fn fch_smbus_base(id: u32, revision: u8, pm: u32) -> Result<u16, String> {
+    if id != FCH_SMBUS_ID {
+        return Err(format!("00:14.0 is 0x{id:08X}, not an AMD FCH SMBus function"));
+    }
+    if revision < FCH_MMIO_REVISION {
+        return Err(format!("FCH SMBus revision 0x{revision:02X} predates the MMIO PM window"));
+    }
+    let [enable, high, ..] = pm.to_le_bytes();
+    if pm == u32::MAX {
+        return Err("the FCH's PM registers read all ones (MMIO not decoded)".into());
+    }
+    if enable & 0x10 == 0 {
+        return Err("the FCH SMBus controller's I/O decode is off".into());
+    }
+    if high == 0 || high == 0xFF {
+        return Err(format!("the FCH SMBus base 0x{:04X} is not one", u16::from(high) << 8));
+    }
+    Ok(u16::from(high) << 8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +363,48 @@ mod tests {
         for hub in SPD_HUBS {
             assert!(!is_writable(hub, 0x0B));
         }
+    }
+
+    #[test]
+    fn the_fch_base_comes_from_pm_0x01_and_only_on_a_zen_fch() {
+        // AM5's FCH: 1022:790B rev 0x71, PM 0x00 = 0x10 (decode on), PM 0x01 = 0x0B.
+        assert_eq!(fch_smbus_base(FCH_SMBUS_ID, 0x71, 0x0000_0B10), Ok(0x0B00));
+        // What PM 0x2C/0x2D held never enters into it, and nothing is guessed.
+        for (id, revision, pm) in [
+            (0x780B_1022, 0x71, 0x0000_0B10),  // not the Zen FCH's function
+            (0xFFFF_FFFF, 0x71, 0x0000_0B10),  // nothing at 00:14.0
+            (FCH_SMBUS_ID, 0x49, 0x0000_0B10), // older than the MMIO window
+            (FCH_SMBUS_ID, 0x71, 0x0000_0B00), // decode off
+            (FCH_SMBUS_ID, 0x71, 0xFFFF_FFFF), // MMIO not decoded
+            (FCH_SMBUS_ID, 0x71, 0x0000_0010), // no base
+            (FCH_SMBUS_ID, 0x71, 0x0000_FF10), // all-ones base
+        ] {
+            assert!(fch_smbus_base(id, revision, pm).is_err(), "{id:08X} rev {revision:02X} PM {pm:08X}");
+        }
+    }
+
+    #[test]
+    fn the_amd_path_writes_no_pmio_index() {
+        // The base comes from a physical read: the PMIO index/data pair appears nowhere in the code
+        // (as 0xCD6, 0x0CD6, 3286 or a constant holding one), and finding the AMD controller
+        // writes no port at all, by any name.
+        let source = include_str!("smbus.rs").to_lowercase();
+        let reader = source.split("#[cfg(test)]").next().unwrap();
+        let code: String = reader
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace('_', "");
+        for pair in ["0xcd6", "0xcd7", "0x0cd6", "0x0cd7", "3286", "3287", "pmio"] {
+            assert!(!code.contains(pair), "{pair}");
+        }
+        let start = code.find("pub fn amd(").expect("Smbus::amd");
+        let body = &code[start..start + code[start..].find("\n    }\n").expect("its end")];
+        for write in ["outb", "outw", "outl", "write"] {
+            assert!(!body.contains(write), "Smbus::amd uses {write}");
+        }
+        assert!(body.contains("physread32(fchpmmmio)"), "the base comes from the MMIO read");
     }
 
     /// `cargo test -p roch-sensors pawnio_thermal -- --ignored --nocapture`, elevated, with PawnIO.

@@ -73,7 +73,8 @@ impl Topology {
     #[cfg(windows)]
     pub fn read() -> Topology {
         use windows_sys::Win32::System::SystemInformation::{
-            GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+            GROUP_AFFINITY, GetLogicalProcessorInformationEx, RelationProcessorCore,
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
         };
         let mut len = 0u32;
         // SAFETY: a size query, then a read into a buffer of that size; each record is walked by
@@ -97,15 +98,22 @@ impl Topology {
                     break;
                 }
                 if (*record).Relationship == RelationProcessorCore {
-                    let p = &(*record).Anonymous.Processor;
-                    let masks_ptr = p.GroupMask.as_ptr();
-                    let masks = (0..p.GroupCount as usize)
+                    // Raw pointers throughout: the group masks run on past the one-element array
+                    // the struct declares, and a pointer taken from a borrow of that array may
+                    // read its one element only.
+                    let p = &raw const (*record).Anonymous.Processor;
+                    let masks_ptr = (&raw const (*p).GroupMask).cast::<GROUP_AFFINITY>();
+                    // No more masks than the record, and the buffer, have room for.
+                    let record_end = size.min(len as usize - at);
+                    let room = record_end.saturating_sub(masks_ptr as usize - record as usize)
+                        / std::mem::size_of::<GROUP_AFFINITY>();
+                    let masks = (0..((*p).GroupCount as usize).min(room))
                         .map(|g| {
-                            let m = *masks_ptr.add(g);
+                            let m = masks_ptr.add(g).read_unaligned();
                             (m.Group, m.Mask as u64)
                         })
                         .collect();
-                    cores.push((p.EfficiencyClass, masks));
+                    cores.push(((*p).EfficiencyClass, masks));
                 }
                 at += size;
             }

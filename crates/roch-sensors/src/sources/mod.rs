@@ -89,7 +89,7 @@ pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
     let msr = options.hardware && driver.pawnio() && msr::available(&sys);
     {
         let s = sys.clone();
-        add("CPU counters", Box::new(move |b: &mut Batch| boxed(cpu_load::CpuLoad::detect(&s, b, !msr))));
+        add("CPU counters", Box::new(move |b: &mut Batch| boxed(cpu_load::CpuLoad::detect(&s, b, msr))));
     }
     if options.hardware {
         let s = sys.clone();
@@ -107,7 +107,16 @@ pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
         let s = sys.clone();
         add("MCHBAR", Box::new(move |b: &mut Batch| boxed(intel_mchbar::IntelMchbar::detect(&s, b, driver))));
         let s = sys.clone();
-        add("SMU PM table", Box::new(move |b: &mut Batch| boxed(amd_smu::AmdSmu::detect(&s, b, driver))));
+        add(
+            "SMU PM table",
+            Box::new(move |b: &mut Batch| {
+                // Answers "no core clocks" by itself if detect panics.
+                let pending = amd_smu::CoreClocksPending::new();
+                let smu = amd_smu::AmdSmu::detect(&s, b, driver);
+                pending.settle(smu.as_ref().is_some_and(amd_smu::AmdSmu::has_core_clocks));
+                boxed(smu)
+            }),
+        );
         let s = sys.clone();
         add("Super I/O", Box::new(move |b: &mut Batch| boxed(superio::SuperIo::detect(&s, b, driver))));
         let s = sys.clone();

@@ -81,11 +81,11 @@ settings are saved under `$XDG_CONFIG_HOME/RochMonitor` or `~/.config/RochMonito
 | System | physical and virtual memory used, available, load | `GlobalMemoryStatusEx` |
 | CPU | per-core temperatures, clocks (ratio × bus clock) and VIDs; per-thread effective clocks; CPU Package; the DTS throttling, critical-temperature and power-limit flags | MSRs through PawnIO (Intel) |
 | CPU | per-thread effective clocks and per-core power (AMD Zen) | MSRs through PawnIO |
-| CPU | Tctl and its limit, per-core temperatures, clocks and voltages, the I/O die, L3 and SVI3 VRM temperatures, VDDCR_VDD/SOC, VDD_MISC, VDDG and VDDP, the SVI3 rails' currents and power, per-core C0 and CC6 residency, PPT/TDC/EDC against their limits and how much of each (and of the thermal limit) is in use, FCLK and UCLK (desktop Ryzen 9000) | SMU PM table through PawnIO's RyzenSMU, else inpoutx64 |
+| CPU | Tctl and its limit, per-core temperatures, clocks and voltages, the I/O die, L3 and SVI3 VRM temperatures, VDDCR_VDD/SOC, VDD_MISC, VDDG and VDDP, the SVI3 rails' currents and power, per-core C0, C1 and CC6 residency, PPT/TDC/EDC against their limits and how much of each (and of the thermal limit) is in use, FCLK and UCLK (desktop Ryzen 9000) | SMU PM table through PawnIO's RyzenSMU, else inpoutx64 |
 | CPU | Core Max (sampled every 200 ms for its peaks), package and IA-core power, VCCSA, VDDQ TX, bus and ring clock | MCHBAR |
 | CPU | total and per-thread usage, labelled P-core/E-core; average, per-thread and effective clocks when PawnIO is not installed | performance counters, `GetLogicalProcessorInformationEx` |
 | Motherboard | temperatures, Vcore, SA, DRAM, CPU AUX (AM5: CPU VCORE SoC/MISC, VDDIO_MEM), +12V/+5V/+3.3V, fan speeds and duty | Super I/O (Nuvoton NCT668x/NCT679x, ITE) |
-| Motherboard | VRM temperature (ASUS boards) | ACPI embedded controller |
+| Motherboard | VRM temperature (ASUS ROG MAXIMUS Z790 APEX, the one board its EC register is confirmed on) | ACPI embedded controller |
 | Memory | data rate, MCLK, UCLK | MCHBAR |
 | Each DIMM | DDR4: on-module thermal sensor. DDR5: SPD hub temperature, PMIC-measured VDD/VDDQ/VPP/VIN/1.8 V/1.0 V and module power | SMBus |
 | Each GPU | temperatures, voltages, every clock domain, load, power, rail currents, fans, VRAM, PCIe link, limiters | Roch GPU's backends |

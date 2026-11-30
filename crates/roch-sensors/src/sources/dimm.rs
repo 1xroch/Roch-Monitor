@@ -185,7 +185,10 @@ impl Dimms {
                         Ok(b) => bus = Some(b),
                         Err(e) => reasons.push(e),
                     },
-                    Platform::AmdFch => bus = Some(Smbus::amd(io)),
+                    Platform::AmdFch => match Smbus::amd(io) {
+                        Ok(b) => bus = Some(b),
+                        Err(e) => reasons.push(e),
+                    },
                 },
                 Err(e) => reasons.push(e.to_owned()),
             }

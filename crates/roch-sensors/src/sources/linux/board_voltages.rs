@@ -4,7 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Duration;
@@ -84,8 +84,33 @@ pub fn factory(sys: &SystemInfo) -> (String, Factory) {
     (SOURCE_NAME.to_owned(), Box::new(move |batch| super::boxed(BoardVoltages::start(&sys, batch))))
 }
 
+/// Where Roch Viewer, run by `uid`, keeps its Super I/O lock: that user's runtime folder, or /tmp
+/// where there is none (Roch Viewer's own fallback when XDG_RUNTIME_DIR is unset), as for root
+/// under sudo, which has no /run/user/0 unless root logged in. /tmp by name rather than TMPDIR:
+/// pkexec clears TMPDIR, so the helper would look somewhere else than a monitor that had it set.
+/// A lock someone else made there first fails the owner check in [`open_lock`]: no lock, not theirs.
 fn lock_path(uid: u32) -> PathBuf {
-    Path::new("/run/user").join(uid.to_string()).join(VIEWER_ISA_LOCK)
+    let runtime = Path::new("/run/user").join(uid.to_string());
+    let folder = if runtime.is_dir() { runtime } else { PathBuf::from(LOCK_FALLBACK) };
+    folder.join(VIEWER_ISA_LOCK)
+}
+
+const LOCK_FALLBACK: &str = "/tmp";
+
+/// Whose lock to share: this process's own user, or, running as root, the desktop user pkexec or
+/// sudo started it for, whose Roch Viewer runs as them and locks in their folder. Root's own folder
+/// would be a lock nobody else takes, and under sudo one that does not exist.
+fn desktop_uid() -> u32 {
+    // SAFETY: geteuid just returns the current effective UID.
+    let euid = unsafe { libc::geteuid() };
+    desktop_uid_from(euid, std::env::var("PKEXEC_UID").ok(), std::env::var("SUDO_UID").ok())
+}
+
+fn desktop_uid_from(euid: u32, pkexec_uid: Option<String>, sudo_uid: Option<String>) -> u32 {
+    if euid != 0 {
+        return euid;
+    }
+    [pkexec_uid, sudo_uid].into_iter().flatten().find_map(|uid| uid.parse().ok()).unwrap_or(0)
 }
 
 struct BoardVoltages {
@@ -114,10 +139,11 @@ impl BoardVoltages {
     }
 
     fn launch(sys: &SystemInfo) -> io::Result<Self> {
-        // Create the shared lock as the desktop user. The helper only opens it and takes a flock.
+        // Create the shared lock as the desktop user's (chowned to them when this runs as root
+        // under sudo). The helper only opens it and takes a flock.
+        open_lock(desktop_uid(), true)?;
         // SAFETY: geteuid just returns the current effective UID.
         let uid = unsafe { libc::geteuid() };
-        open_lock(uid, true)?;
         // The copy `rochmonitor setup` installed, while it is this build: polkit lets that one
         // start without a password.
         let exe = super::setup::helper_program()?;
@@ -245,13 +271,33 @@ impl Rail {
 }
 
 fn open_lock(uid: u32, create: bool) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(create)
-        .create(create)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(lock_path(uid))?;
+    let path = lock_path(uid);
+    let open = |new: bool| {
+        let mut options = OpenOptions::new();
+        options.read(true).write(create).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        if new {
+            options.create_new(true);
+        }
+        options.open(&path)
+    };
+    let file = if create {
+        match open(true) {
+            Ok(file) => {
+                // Made here, so it is ours to give: root under sudo makes it for the desktop user,
+                // whose Roch Viewer must be able to open it. Nothing that was already there is
+                // chowned.
+                // SAFETY: geteuid just returns the current effective UID.
+                if unsafe { libc::geteuid() } != uid {
+                    fchown(&file, Some(uid), None)?;
+                }
+                file
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open(false)?,
+            Err(error) => return Err(error),
+        }
+    } else {
+        open(false)?
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.uid() != uid {
         return Err(io::Error::other("Invalid Roch Viewer ISA lock file"));
@@ -339,7 +385,7 @@ pub fn serve() -> i32 {
     {
         return 1;
     }
-    let uid = std::env::var("PKEXEC_UID").ok().and_then(|uid| uid.parse().ok()).unwrap_or(0);
+    let uid = desktop_uid();
     let mut stdout = io::stdout().lock();
     if kernel_owns_superio() {
         let mut frame = [0; FRAME_SIZE];
@@ -377,5 +423,23 @@ mod tests {
             assert_eq!(rail.decode(0), None);
             assert_eq!(rail.decode(255), None);
         }
+    }
+
+    #[test]
+    fn root_shares_the_desktop_user_s_lock() {
+        // As a user: that user's, whatever the environment says.
+        assert_eq!(desktop_uid_from(1000, Some("0".into()), Some("1001".into())), 1000);
+        // As root through pkexec (the helper) or sudo (the whole monitor): the user behind it.
+        assert_eq!(desktop_uid_from(0, Some("1000".into()), None), 1000);
+        assert_eq!(desktop_uid_from(0, None, Some("1000".into())), 1000);
+        assert_eq!(desktop_uid_from(0, Some("x".into()), Some("1000".into())), 1000);
+        // Root logged in as root: its own.
+        assert_eq!(desktop_uid_from(0, None, None), 0);
+    }
+
+    #[test]
+    fn a_user_without_a_runtime_folder_locks_where_roch_viewer_falls_back_to() {
+        // No such user has a /run/user folder. /tmp whatever TMPDIR says, which pkexec clears.
+        assert_eq!(lock_path(4_000_000_000), Path::new("/tmp").join(VIEWER_ISA_LOCK));
     }
 }

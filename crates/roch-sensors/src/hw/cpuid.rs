@@ -81,11 +81,13 @@ impl CpuId {
         self.vendor() == Vendor::Intel && self.family == 6 && matches!(self.model, 0x97 | 0x9A | 0xB7 | 0xBA | 0xBF)
     }
 
-    /// Core Ultra 200S (Arrow Lake-S), whose memory-controller block moved by 0x10000.
+    /// Core Ultra 200S (Arrow Lake-S), whose memory-controller block moved by 0x10000. By model
+    /// alone: this once also took any brand containing "CORE(TM) ULTRA", which never matched, since
+    /// the brand is stored with its trademarks already stripped, and must not be made to. "Core
+    /// Ultra" also names Meteor Lake (0xAA) and Lunar Lake (0xBD), whose MCHBAR is laid out
+    /// otherwise, and the Arrow Lake layout read there would be numbers from the wrong registers.
     pub fn is_arrow_lake(&self) -> bool {
-        self.vendor() == Vendor::Intel
-            && self.family == 6
-            && (matches!(self.model, 0xC5 | 0xC6) || self.brand.to_uppercase().contains("CORE(TM) ULTRA"))
+        self.vendor() == Vendor::Intel && self.family == 6 && matches!(self.model, 0xC5 | 0xC6)
     }
 }
 
@@ -127,6 +129,22 @@ mod tests {
         let c = CpuId { vendor: "GenuineIntel".into(), family: 6, model: 0xB7, ..Default::default() };
         assert!(c.is_lga1700());
         assert!(!c.is_arrow_lake());
+    }
+
+    #[test]
+    fn arrow_lake_is_told_by_its_model_not_by_core_ultra() {
+        let intel = |model: u32, brand: &str| CpuId {
+            vendor: "GenuineIntel".into(),
+            family: 6,
+            model,
+            brand: clean_brand(brand),
+            ..Default::default()
+        };
+        assert!(intel(0xC6, "Intel(R) Core(TM) Ultra 7 270K Plus").is_arrow_lake());
+        assert!(intel(0xC6, "Intel(R) Core(TM) Ultra 9 285K").is_arrow_lake());
+        // Meteor Lake and Lunar Lake are Core Ultra too, with another memory controller.
+        assert!(!intel(0xAA, "Intel(R) Core(TM) Ultra 7 155H").is_arrow_lake());
+        assert!(!intel(0xBD, "Intel(R) Core(TM) Ultra 7 258V").is_arrow_lake());
     }
 
     #[cfg(target_arch = "x86_64")]

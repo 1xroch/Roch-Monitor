@@ -151,18 +151,24 @@ mod imp {
         let mut buf = vec![0u64; 64];
         let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8) };
         let Some(got) = query(h, StorageDeviceTemperatureProperty, bytes) else { return Vec::new() };
-        let head = std::mem::size_of::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>()
-            - std::mem::size_of::<STORAGE_TEMPERATURE_INFO>();
+        let head = std::mem::offset_of!(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo);
+        let entry = std::mem::size_of::<STORAGE_TEMPERATURE_INFO>();
         if got < head {
             return Vec::new();
         }
-        // SAFETY: the buffer is 8-byte aligned and at least one descriptor long.
-        let d = unsafe { &*(buf.as_ptr() as *const STORAGE_TEMPERATURE_DATA_DESCRIPTOR) };
-        let first = d.TemperatureInfo.as_ptr();
-        let count = (d.InfoCount as usize).min((got - head) / std::mem::size_of::<STORAGE_TEMPERATURE_INFO>());
+        let base = buf.as_ptr() as *const u8;
+        // SAFETY: the buffer is longer than one descriptor, and zeroed past what the driver wrote.
+        let d: STORAGE_TEMPERATURE_DATA_DESCRIPTOR = unsafe { std::ptr::read_unaligned(base.cast()) };
+        let count = (d.InfoCount as usize).min((got - head) / entry);
         (0..count)
-            // SAFETY: bounded by the byte count the driver returned.
-            .map(|i| unsafe { ((*first.add(i)).Index, (*first.add(i)).Temperature as f64) })
+            .map(|i| {
+                // SAFETY: inside the byte count the driver returned. The entries run on past the
+                // one-element array the descriptor declares, so each is read through a pointer
+                // derived from the whole buffer, not from a borrow of that array, which covers one.
+                let t: STORAGE_TEMPERATURE_INFO =
+                    unsafe { std::ptr::read_unaligned(base.add(head + i * entry).cast()) };
+                (t.Index, t.Temperature as f64)
+            })
             .collect()
     }
 }

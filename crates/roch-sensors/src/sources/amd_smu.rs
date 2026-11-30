@@ -32,6 +32,7 @@
 //! never ran the mailbox there, and its table is another version.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::engine::{Batch, Source};
@@ -253,6 +254,17 @@ pub static METRICS: [Metric; 4] = [
     Metric { key: "scalar", label: "Scalar", unit: "x", min_value: 0.1, max_value: 10.0, decimals: 2 },
 ];
 
+/// The ceiling on a PPT/TDC/EDC *limit*. A figure is a draw, and a desktop socket draws nowhere
+/// near 1000 W or A; a limit is a setting, and PBO's "Motherboard" limits are whatever the board
+/// vendor wrote (the X870 bench has reported 810 W, 540 A and 720 A; a bigger VRM's can pass 1000).
+/// Firmware takes limits in mW and mA as a u32, so none can be above u32::MAX thousandths; one
+/// past that is a decode error, and one under it, however large, is the limit that is set. The
+/// table holds it as an f32, which rounds 4294967.295 up to 4294967.5, so the ceiling is that f32.
+///
+/// This band is for showing a limit only. Whether a table is trusted at all is decided on the
+/// figures' own bands (see [`decode_table`]): nearly any positive float lands inside this one.
+pub const LIMIT_MAX: f64 = (u32::MAX as f64 / 1000.0) as f32 as f64;
+
 /// A metric's two PM-table offsets: (its reading, its limit), either of which a table may lack.
 pub type MetricOffsets = (Option<u64>, Option<u64>);
 
@@ -346,11 +358,16 @@ pub const OFFSET_CORE_VOLTAGE: u64 = 0x4D4;
 pub const OFFSET_CORE_TEMPERATURE: u64 = 0x4F4;
 /// GHz.
 pub const OFFSET_CORE_CLOCK: u64 = 0x514;
-/// Each core's share of the interval in C0 and in CC6, in percent. The two blocks sum to 100.000
-/// for every slot, and the one-core load put slot 3 at 100.0 and 0.0 (slot 0 when CPU 1 was
-/// loaded) while the idle cores sat at 0.3-8 % and 92-99.7 %, as HWiNFO's C-State Residency does.
+/// Each core's share of the interval in C0, C1 and CC6, in percent: three blocks back to back, as
+/// ryzen_monitor's tables have CORE_C0, CORE_CC1 and CORE_CC6. On the B850M bench C0 and 0x574
+/// alone summed to 100.000, and the one-core load put slot 3 at 100.0 and 0.0, so 0x574 was taken
+/// for CC6; its idle cores evidently never went below C1. On the X870 bench, where they do, the
+/// three blocks are what sum to 100.000 for every slot (idle: slot 1 at 6.6 + 9.3 + 84.1, and
+/// slot 0, which stayed out of CC6 throughout, at 3.0 + 97.0 + 0.0), and reading 0x574 as CC6
+/// showed 98 % CC6 for the one core that never reached it and 11-30 % for the ones sitting in it.
 pub const OFFSET_CORE_C0: u64 = 0x554;
-pub const OFFSET_CORE_CC6: u64 = 0x574;
+pub const OFFSET_CORE_C1: u64 = 0x574;
+pub const OFFSET_CORE_CC6: u64 = 0x594;
 pub const CORE_VOLTAGE_BAND: (f64, f64) = (0.2, 1.8);
 /// MHz, after the table's GHz is scaled.
 pub const CORE_CLOCK_BAND: (f64, f64) = (400.0, 7000.0);
@@ -362,9 +379,10 @@ pub struct CoreSample {
     pub temperature: Option<f64>,
     pub voltage: Option<f64>,
     pub clock_mhz: Option<f64>,
-    /// Percent of the interval in C0 and in CC6. Zero is a real residency, so these are kept only
+    /// Percent of the interval in C0, C1 and CC6. Zero is a real residency, so these are kept only
     /// for a slot whose temperature shows a core is there.
     pub c0: Option<f64>,
+    pub c1: Option<f64>,
     pub cc6: Option<f64>,
 }
 
@@ -408,15 +426,21 @@ pub fn validate_power(metric: &Metric, value: f64) -> Option<f64> {
     (value.is_finite() && (metric.min_value..=metric.max_value).contains(&value)).then_some(value)
 }
 
-/// Roch Viewer's `validate_clocks`: both clocks inside their bands and near a whole MHz (telemetry
-/// is a float, the clocks are discrete), and UCLK at MCLK or half of it, against the memory
-/// controller's own MCLK when there is one and the table's otherwise. Both, rounded, or neither.
+/// The limit, if it is one firmware can hold for this figure: [`LIMIT_MAX`] rather than the
+/// figure's own ceiling above.
+pub fn validate_limit(metric: &Metric, value: f64) -> Option<f64> {
+    (value.is_finite() && (metric.min_value..=metric.max_value.max(LIMIT_MAX)).contains(&value)).then_some(value)
+}
+
+/// Roch Viewer's `validate_clocks`: both clocks inside their bands, and UCLK at MCLK or half of it,
+/// against the memory controller's own MCLK when there is one and the table's otherwise. Both,
+/// rounded to the MHz, or neither.
+///
+/// Roch Viewer also asks each clock to sit within 1.5 MHz of a whole one, which nothing can fail:
+/// a float is never more than 0.5 from its rounding. That check is left out rather than tightened,
+/// because a real FCLK need not be whole: the X870 bench's is 2133.3335, 6400 MT/s over three.
 pub fn validate_clocks(fclk: f64, uclk: f64, mclk: Option<f64>, umc_mclk: Option<f64>) -> Option<(f64, f64)> {
     if !(FCLK_MIN_MHZ..=FCLK_MAX_MHZ).contains(&fclk) || !(UCLK_MIN_MHZ..=UCLK_MAX_MHZ).contains(&uclk) {
-        return None;
-    }
-    // Python's round() is half-to-even, so these are too.
-    if (fclk - fclk.round_ties_even()).abs() > 1.5 || (uclk - uclk.round_ties_even()).abs() > 1.5 {
         return None;
     }
     if let Some(reference) = umc_mclk.or(mclk)
@@ -427,6 +451,7 @@ pub fn validate_clocks(fclk: f64, uclk: f64, mclk: Option<f64>, umc_mclk: Option
             return None;
         }
     }
+    // Python's round() is half-to-even, so these are too.
     Some((fclk.round_ties_even(), uclk.round_ties_even()))
 }
 
@@ -459,11 +484,11 @@ pub fn decode_power(
     let (mut values, mut limits) = (BTreeMap::new(), BTreeMap::new());
     for &(key, (value_offset, limit_offset)) in offsets {
         let Some(metric) = metric(key) else { continue };
-        let decode = |offset: Option<u64>| table_float(read, base, offset?).and_then(|v| validate_power(metric, v));
-        if let Some(v) = decode(value_offset) {
+        let decode = |offset: Option<u64>| table_float(read, base, offset?);
+        if let Some(v) = decode(value_offset).and_then(|v| validate_power(metric, v)) {
             values.insert(metric.key, v);
         }
-        if let Some(v) = decode(limit_offset) {
+        if let Some(v) = decode(limit_offset).and_then(|v| validate_limit(metric, v)) {
             limits.insert(metric.key, v);
         }
     }
@@ -511,6 +536,7 @@ pub fn decode_cores(read: TableRead<'_>, base: u64) -> Vec<CoreSample> {
                 voltage: at(OFFSET_CORE_VOLTAGE).and_then(|v| inside(v, CORE_VOLTAGE_BAND)),
                 clock_mhz: at(OFFSET_CORE_CLOCK).and_then(|ghz| inside(ghz * 1000.0, CORE_CLOCK_BAND)),
                 c0: residency(OFFSET_CORE_C0),
+                c1: residency(OFFSET_CORE_C1),
                 cc6: residency(OFFSET_CORE_CC6),
             }
         })
@@ -552,6 +578,12 @@ impl Snapshot {
     }
 }
 
+/// Whether a table's power figures make it believable: a reading, or a limit, inside the figure's
+/// own band. Not [`LIMIT_MAX`]'s: a limit is shown up to that, but trust is not given on it.
+fn trusted(power: &BTreeMap<&'static str, f64>, limits: &BTreeMap<&'static str, f64>) -> bool {
+    !power.is_empty() || limits.iter().any(|(&key, &v)| metric(key).is_some_and(|m| validate_power(m, v).is_some()))
+}
+
 /// Everything the confirmed offsets hold, from a table already transferred to `base`.
 pub fn decode_table(read: TableRead<'_>, version: u32, base: u64) -> Snapshot {
     let (power, limits) = decode_power(read, base, &POWER_OFFSETS);
@@ -559,7 +591,7 @@ pub fn decode_table(read: TableRead<'_>, version: u32, base: u64) -> Snapshot {
     // no power figure is believable is not trusted for temperatures, whose band includes the 0.0
     // an unwritten table holds.
     // The SVI3 figures and the per-core blocks ride on them the same way.
-    let trusted = !(power.is_empty() && limits.is_empty());
+    let trusted = trusted(&power, &limits);
     let temperatures = if trusted { decode_temperatures(read, base, &TEMPERATURE_OFFSETS) } else { BTreeMap::new() };
     Snapshot {
         version,
@@ -567,7 +599,9 @@ pub fn decode_table(read: TableRead<'_>, version: u32, base: u64) -> Snapshot {
         clocks: decode_clocks(read, base, None),
         voltages: decode_voltages(read, base, &VOLTAGE_OFFSETS),
         power,
-        limits,
+        // An untrusted table's limits are all outside the figures' bands, or it would be trusted:
+        // a lone large float is not shown as a limit either.
+        limits: if trusted { limits } else { BTreeMap::new() },
         temperatures,
         svi3: if trusted { decode_svi3(read, base, &SVI3_OFFSETS) } else { BTreeMap::new() },
         cores: if trusted { decode_cores(read, base) } else { Vec::new() },
@@ -801,7 +835,7 @@ pub fn read_pm_table<R: RootComplex + ?Sized, C: Clock + ?Sized>(
     let mut snapshot = decode_table(table, version, base);
     // Asked for last, with the table already in hand, so a firmware that will not answer the
     // getter costs the scalar and nothing else.
-    if (!snapshot.power.is_empty() || !snapshot.limits.is_empty())
+    if trusted(&snapshot.power, &snapshot.limits)
         && let Some(scalar) = mailbox.pbo_scalar()
     {
         snapshot.power.insert("scalar", scalar);
@@ -889,6 +923,52 @@ pub fn cpu_gate(sys: &SystemInfo) -> Result<(), String> {
 
 // ---------------------------------------------------------------------------------------------
 // The source.
+
+/// Whether this table gives each core's clock: unknown until detection has finished, then yes or
+/// no. The performance-counter clocks (`cpu_load`) stand aside for the per-core MSRs, which on AMD
+/// give effective clocks only, so they wait on this to learn whether anything else gives the
+/// cores' own clocks: on a dual-CCD part, a Ryzen 7000 or a 5000, nothing does.
+static CORE_CLOCKS: AtomicU8 = AtomicU8::new(UNDECIDED);
+const UNDECIDED: u8 = 0;
+const NO_CORE_CLOCKS: u8 = 1;
+const HAS_CORE_CLOCKS: u8 = 2;
+
+/// `None` while detection is still running.
+pub fn core_clocks() -> Option<bool> {
+    match CORE_CLOCKS.load(Ordering::Relaxed) {
+        UNDECIDED => None,
+        state => Some(state == HAS_CORE_CLOCKS),
+    }
+}
+
+/// Detection's answer to [`core_clocks`], held while `detect` runs. [`settle`](Self::settle) gives
+/// the answer; dropped without one, as when `detect` panics (the engine catches it and carries on),
+/// it records "no", so the counters' Core Clock rows are not held back for ever. A detection that
+/// hangs instead is the counters' own wait to bound (`cpu_load`).
+pub struct CoreClocksPending(&'static AtomicU8);
+
+impl CoreClocksPending {
+    pub fn new() -> Self {
+        Self(&CORE_CLOCKS)
+    }
+
+    pub fn settle(self, yes: bool) {
+        self.0.store(if yes { HAS_CORE_CLOCKS } else { NO_CORE_CLOCKS }, Ordering::Relaxed);
+    }
+}
+
+impl Default for CoreClocksPending {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CoreClocksPending {
+    fn drop(&mut self) {
+        // Only an answer nobody gave: after `settle` this changes nothing.
+        let _ = self.0.compare_exchange(UNDECIDED, NO_CORE_CLOCKS, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
 
 fn offset_of(table: &[(&str, u64)], key: &str) -> u64 {
     table.iter().find(|(k, _)| *k == key).map_or(0, |&(_, o)| o)
@@ -1042,6 +1122,15 @@ fn rows(s: Option<&Snapshot>) -> Vec<(SensorInfo, Option<f64>)> {
     core_family(
         &mut rows,
         s,
+        ("load/pm-c1-core", Group::Load, "Core C1 Residency (avg)", "%", 1),
+        " C1",
+        OFFSET_CORE_C1,
+        Summary::Mean,
+        |c| c.c1,
+    );
+    core_family(
+        &mut rows,
+        s,
         ("load/pm-cc6-core", Group::Load, "Core CC6 Residency (avg)", "%", 1),
         " CC6",
         OFFSET_CORE_CC6,
@@ -1151,6 +1240,8 @@ pub struct AmdSmu {
     last_run: Instant,
     status: String,
     stopped: bool,
+    /// The first good run gave at least one core's clock.
+    core_clocks: bool,
 }
 
 /// What trying one transport came to.
@@ -1213,6 +1304,7 @@ impl AmdSmu {
             last_run: Instant::now(),
             status: String::new(),
             stopped: false,
+            core_clocks: false,
         };
         let mut last = None;
         for attempt in 0..ATTEMPTS {
@@ -1221,6 +1313,7 @@ impl AmdSmu {
             }
             match smu.run() {
                 Ok(snapshot) => {
+                    smu.core_clocks = snapshot.cores.iter().any(|c| c.clock_mhz.is_some());
                     smu.publish(out, Some(&snapshot));
                     return Tried::Found(Box::new(smu));
                 }
@@ -1234,6 +1327,11 @@ impl AmdSmu {
         }
         let why = last.map_or_else(String::new, |e| e.to_string());
         Tried::Next(format!("SMU PM table ({through}): {why} ({ATTEMPTS} attempts); not asked again this session"))
+    }
+
+    /// Whether the table gives each core's clock (see [`core_clocks`]).
+    pub fn has_core_clocks(&self) -> bool {
+        self.core_clocks
     }
 
     fn run(&mut self) -> Result<Snapshot, RsmuError> {
@@ -1696,8 +1794,8 @@ mod tests {
         // 8 temperatures, 6 rails, 2 clocks, 3 figures and 3 limits, the scalar: what the B850M
         // capture holds. Beside them, three per-core blocks (a heading and a row per slot), the
         // six SVI3 figures and their total, which that capture does not carry.
-        // Then the two residency blocks, and the four limit percentages, which that capture fills.
-        assert_eq!(full.len(), 23 + 5 * (1 + CORE_SLOTS) + 7 + 4);
+        // Then the three residency blocks, and the four limit percentages, which that capture fills.
+        assert_eq!(full.len(), 23 + 6 * (1 + CORE_SLOTS) + 7 + 4);
         let filled = full.iter().filter(|(_, v)| v.is_some()).count();
         assert_eq!(filled, 23 + 4, "the bench table fills every row it holds");
         assert!(rows(None).iter().all(|(_, v)| v.is_none()));
@@ -1792,6 +1890,12 @@ mod tests {
     }
 
     #[test]
+    fn a_fabric_clock_off_the_whole_mhz_is_still_one() {
+        // The X870 bench's FCLK at DDR5-6400: a third of 6400, not a whole MHz.
+        assert_eq!(validate_clocks(2133.3335, 3200.0, Some(3200.0), None), Some((2133.0, 3200.0)));
+    }
+
+    #[test]
     fn the_expected_version_is_the_benchs() {
         assert_eq!(EXPECTED_TABLE_VERSION, 0x620105);
     }
@@ -1804,8 +1908,28 @@ mod tests {
         for &(_, (value, limit)) in &POWER_OFFSETS {
             all.extend(value.into_iter().chain(limit));
         }
+        // Every slot of every per-core block, which must not overlap one another either.
+        for block in [
+            OFFSET_CORE_VOLTAGE,
+            OFFSET_CORE_TEMPERATURE,
+            OFFSET_CORE_CLOCK,
+            OFFSET_CORE_C0,
+            OFFSET_CORE_C1,
+            OFFSET_CORE_CC6,
+        ] {
+            all.extend((0..CORE_SLOTS as u64).map(|slot| block + 4 * slot));
+        }
         assert!(all.iter().all(|&o| o % 4 == 0 && o + 4 <= PM_TABLE_LENGTH));
         assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn the_residency_blocks_are_c0_c1_and_cc6_in_that_order() {
+        // CC6 is the third block, not the second: the second is C1, which an idle core that never
+        // powers down spends nearly all its time in.
+        let block = 4 * CORE_SLOTS as u64;
+        assert_eq!((OFFSET_CORE_C0, OFFSET_CORE_C1, OFFSET_CORE_CC6), (0x554, 0x574, 0x594));
+        assert_eq!((OFFSET_CORE_C1 - OFFSET_CORE_C0, OFFSET_CORE_CC6 - OFFSET_CORE_C1), (block, block));
     }
 
     // -- Power (Roch Viewer's test_amd_smu_power).
@@ -1829,6 +1953,66 @@ mod tests {
         for bad in [0.0, 5000.0, f64::NAN] {
             assert_eq!(validate_power(ppt, bad), None);
         }
+    }
+
+    #[test]
+    fn a_motherboard_limit_above_1000_is_kept_but_a_draw_that_high_is_not() {
+        // PBO's "Motherboard" limits are the board vendor's numbers, and can pass 1000; a reading
+        // of 4096 W is still a decode error.
+        let table = HashMap::from([
+            (0x008u64, dword(4096.0)),
+            (0x00C, dword(4096.0)),
+            (0x020, dword(1500.0)),
+            (0x024, dword(20.0)),
+            (0x0FC, dword(9e9)),
+        ]);
+        let (values, limits) = decode_power(&|a| table.get(&a).copied(), 0, &POWER_OFFSETS);
+        assert_eq!(limits, BTreeMap::from([("ppt", 4096.0), ("tdc", 1500.0)]), "EDC's 9e9 is past any u32 mA");
+        assert_eq!(values, BTreeMap::from([("tdc", 20.0)]));
+        let tdc = metric("tdc").unwrap();
+        assert_eq!(validate_limit(tdc, 0.0), None);
+        assert_eq!(validate_limit(tdc, f64::INFINITY), None);
+        // "No limit" set as u32::MAX mA, as the table's f32 holds it (4294967.5, not .295), is
+        // kept; the next float up is past anything firmware can hold.
+        let most = (u32::MAX as f64 / 1000.0) as f32;
+        let as_stored = decode_table_float(most.to_bits()).unwrap();
+        assert_eq!(as_stored, 4_294_967.5);
+        assert_eq!(validate_limit(tdc, as_stored), Some(as_stored));
+        let past = decode_table_float(most.to_bits() + 1).unwrap();
+        assert_eq!(validate_limit(tdc, past), None);
+    }
+
+    #[test]
+    fn a_detection_that_panics_still_answers_no_core_clocks() {
+        static STATE: AtomicU8 = AtomicU8::new(UNDECIDED);
+        let panicked = std::panic::catch_unwind(|| {
+            let _pending = CoreClocksPending(&STATE);
+            panic!("detect fell over");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(STATE.load(Ordering::Relaxed), NO_CORE_CLOCKS, "not left undecided");
+        // An answer given stands; the guard's drop does not overwrite it.
+        static ANSWERED: AtomicU8 = AtomicU8::new(UNDECIDED);
+        CoreClocksPending(&ANSWERED).settle(true);
+        assert_eq!(ANSWERED.load(Ordering::Relaxed), HAS_CORE_CLOCKS);
+    }
+
+    #[test]
+    fn a_large_limit_alone_does_not_make_a_table_trusted() {
+        // Nothing believable but one big float where PPT's limit sits, and a temperature-looking
+        // one where Tctl sits: the wide limit band must not vouch for the table.
+        let mut dwords = vec![0u32; (PM_TABLE_LENGTH as usize).div_ceil(4)];
+        dwords[0x008 / 4] = dword(3_000_000.0);
+        dwords[0x02C / 4] = dword(45.0);
+        let qwords: Vec<u64> = dwords.chunks(2).map(|p| p[0] as u64 | (*p.get(1).unwrap_or(&0) as u64) << 32).collect();
+        let s = decode_table(&copied_table(X870_BASE, &qwords), EXPECTED_TABLE_VERSION, X870_BASE);
+        assert!(s.temperatures.is_empty() && s.limits.is_empty() && s.cores.is_empty());
+        // With a reading beside it, the same limit is the board's, and shown.
+        dwords[0x00C / 4] = dword(40.0);
+        let qwords: Vec<u64> = dwords.chunks(2).map(|p| p[0] as u64 | (*p.get(1).unwrap_or(&0) as u64) << 32).collect();
+        let s = decode_table(&copied_table(X870_BASE, &qwords), EXPECTED_TABLE_VERSION, X870_BASE);
+        assert_eq!(s.limits.get("ppt"), Some(&3_000_000.0));
+        assert_eq!(s.temperatures.get("cpu"), Some(&45.0));
     }
 
     #[test]
@@ -2217,10 +2401,13 @@ mod tests {
             put(OFFSET_CORE_TEMPERATURE + at, temperatures[core]);
             put(OFFSET_CORE_VOLTAGE + at, voltages[core]);
             put(OFFSET_CORE_CLOCK + at, 5.6216);
-            // The idle residencies off the same capture: C0 and CC6 sum to 100 per core.
+            // Idle residencies as the same bench reads them: C0, C1 and CC6 sum to 100 per core,
+            // and slot 0 never leaves C1.
             let c0 = [1.4248, 47.6546, 3.8106, 3.9721, 5.2521, 1.7391, 1.4072, 23.2709][core];
+            let c1 = [98.5752, 9.3153, 11.6781, 10.1271, 11.4472, 12.0018, 8.6009, 24.0926][core];
             put(OFFSET_CORE_C0 + at, c0);
-            put(OFFSET_CORE_CC6 + at, 100.0 - c0);
+            put(OFFSET_CORE_C1 + at, c1);
+            put(OFFSET_CORE_CC6 + at, (100.0 - c0 - c1).max(0.0));
         }
         dwords.chunks(2).map(|p| p[0] as u64 | (*p.get(1).unwrap_or(&0) as u64) << 32).collect()
     }
@@ -2274,8 +2461,14 @@ mod tests {
     fn a_six_core_part_s_empty_slots_are_no_cores() {
         let mut qwords = x870_capture();
         // Zero slots 6 and 7 of every block, as an unwritten slot reads.
-        for offset in [OFFSET_CORE_TEMPERATURE, OFFSET_CORE_VOLTAGE, OFFSET_CORE_CLOCK, OFFSET_CORE_C0, OFFSET_CORE_CC6]
-        {
+        for offset in [
+            OFFSET_CORE_TEMPERATURE,
+            OFFSET_CORE_VOLTAGE,
+            OFFSET_CORE_CLOCK,
+            OFFSET_CORE_C0,
+            OFFSET_CORE_C1,
+            OFFSET_CORE_CC6,
+        ] {
             for slot in 6..8u64 {
                 let dword = ((offset + 4 * slot) / 4) as usize;
                 let shift = if dword.is_multiple_of(2) { 0 } else { 32 };
@@ -2293,8 +2486,11 @@ mod tests {
         let s = decode_copied_table(EXPECTED_TABLE_VERSION, X870_BASE, &x870_capture()).unwrap();
         assert!(close(s.cores[1].c0.unwrap(), 47.6546, 1e-4));
         for core in &s.cores {
-            assert!(close(core.c0.unwrap() + core.cc6.unwrap(), 100.0, 1e-3));
+            assert!(close(core.c0.unwrap() + core.c1.unwrap() + core.cc6.unwrap(), 100.0, 1e-3));
         }
+        // The core that sat in C1 shows as in C1, not as in CC6, and the one in CC6 as in CC6.
+        assert!(close(s.cores[0].c1.unwrap(), 98.5752, 1e-4) && close(s.cores[0].cc6.unwrap(), 0.0, 1e-3));
+        assert!(close(s.cores[2].cc6.unwrap(), 100.0 - 3.8106 - 11.6781, 1e-3));
         // 57.9091 W of 810 W, 22.0701 A of 540 A, 37.25 A of 720 A, 42.078 C of 95 C.
         assert!(close(limit_used(&s, "ppt").unwrap(), 7.149, 1e-3));
         assert!(close(limit_used(&s, "tdc").unwrap(), 4.087, 1e-3));
@@ -2304,6 +2500,11 @@ mod tests {
         let row = |key: &str| rows.iter().find(|(i, _)| i.key == key).unwrap();
         assert_eq!(row("cpu/load/pm-c0-core1").0.label, "Core 1 C0");
         assert_eq!(row("cpu/load/pm-c0-core1").0.parent.as_deref(), Some("cpu/load/pm-c0-cores"));
+        assert_eq!(row("cpu/load/pm-c1-core0").0.label, "Core 0 C1");
+        assert!(row("cpu/load/pm-c1-core0").0.source.ends_with("+0x574"));
+        assert_eq!(row("cpu/load/pm-cc6-core0").0.label, "Core 0 CC6");
+        assert!(row("cpu/load/pm-cc6-core0").0.source.ends_with("+0x594"));
+        assert!(close(row("cpu/load/pm-cc6-core0").1.unwrap(), 0.0, 1e-3));
         assert_eq!((row("cpu/limit/ppt").0.unit.as_str(), row("cpu/limit/ppt").0.group), ("%", Group::Limiters));
         // A zero limit is no percentage, and a slot with no core has no residency even though
         // zero would be a believable one.
