@@ -51,6 +51,7 @@ pub const DEFAULT_FAMILY: &str = "Liberation Mono";
 #[cfg(not(windows))]
 pub const DEFAULT_FONT_LABEL: &str = "Liberation Mono (default)";
 
+#[cfg(any(windows, test))]
 const STYLE_WORDS: &[&str] = &[
     "Regular",
     "Bold",
@@ -74,6 +75,7 @@ const STYLE_WORDS: &[&str] = &[
 ];
 
 /// "Consolas Bold (TrueType)" -> ("Consolas", "Bold").
+#[cfg(any(windows, test))]
 fn split_name(entry: &str) -> (String, String) {
     let base = entry.split(" (").next().unwrap_or(entry).trim();
     let mut family: Vec<&str> = base.split(' ').collect();
@@ -88,6 +90,7 @@ fn split_name(entry: &str) -> (String, String) {
     (family.join(" "), style.join(" "))
 }
 
+#[cfg(any(windows, test))]
 fn font_path(value: &str, fonts_dir: &Path) -> PathBuf {
     let path = PathBuf::from(value);
     if path.is_absolute() { path } else { fonts_dir.join(path) }
@@ -116,6 +119,7 @@ fn finish_families(regular: BTreeMap<String, PathBuf>, bold: BTreeMap<String, Pa
 }
 
 /// Group registry entries into families, fixed-pitch first. Pure, so it can be tested.
+#[cfg(any(windows, test))]
 pub fn families_from_entries(entries: &[(String, String)], fonts_dir: &Path) -> Vec<Family> {
     let mut regular: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut bold: BTreeMap<String, PathBuf> = BTreeMap::new();
