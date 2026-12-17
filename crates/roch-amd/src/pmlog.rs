@@ -124,7 +124,14 @@ impl PmLogStream {
 
     /// Whether the driver has written anything yet.
     pub fn has_sample(&self) -> bool {
-        self.read_values().is_some_and(|values| values[0][0] != 0)
+        if self.address == 0 {
+            return false;
+        }
+        let data = self.address as *const PmLogData;
+        // SAFETY: the driver owns this block for the lifetime of the stream; checking only slot 0
+        // avoids copying 2 KB on every 25 ms poll during startup.
+        let first = unsafe { std::ptr::read_volatile(&raw const (*data).values[0]) };
+        first[0] != 0
     }
 
     /// Block until the driver's first sample lands, or [`FIRST_SAMPLE_TIMEOUT`] passes.
@@ -141,7 +148,8 @@ impl PmLogStream {
         }
     }
 
-    /// A copy of the driver's sample array, or `None` when there is no block to read.
+    /// A copy of the driver's sample array up to its zero-ID terminator, or `None` when there is
+    /// no block to read.
     fn read_values(&self) -> Option<[[u32; 2]; 256]> {
         if self.address == 0 {
             return None;
@@ -152,7 +160,11 @@ impl PmLogStream {
             // SAFETY: the driver owns this block and keeps it alive until the stream is stopped,
             // which only `Drop` does. Volatile because the driver rewrites it from its own thread
             // while we read, and a raw pointer throughout because the block is never a reference.
-            *slot = unsafe { std::ptr::read_volatile(&raw const (*data).values[index]) };
+            let entry = unsafe { std::ptr::read_volatile(&raw const (*data).values[index]) };
+            *slot = entry;
+            if entry[0] == 0 {
+                break;
+            }
         }
         Some(values)
     }
@@ -189,7 +201,6 @@ fn parse(values: &[[u32; 2]; 256]) -> HashMap<i32, f64> {
 mod tests {
     use super::*;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn block(pairs: &[(u32, u32)]) -> [[u32; 2]; 256] {
         let mut values = [[0u32; 2]; 256];
@@ -235,16 +246,19 @@ mod tests {
         assert_eq!(parse(&block(&[(74, -5i32 as u32)]))[&74], -5.0);
     }
 
-    static ORDER: AtomicUsize = AtomicUsize::new(0);
+    use std::cell::Cell;
+
+    thread_local! {
+        static ORDER: Cell<usize> = const { Cell::new(0) };
+    }
 
     unsafe extern "C" fn record_stop(_: *mut c_void, _: i32, _: u32) -> i32 {
-        ORDER.store(1, Ordering::SeqCst);
+        ORDER.with(|o| o.set(1));
         ADL_OK
     }
 
     unsafe extern "C" fn record_destroy(_: *mut c_void, _: u32) -> i32 {
-        let previous = ORDER.load(Ordering::SeqCst);
-        ORDER.store(previous * 10 + 2, Ordering::SeqCst);
+        ORDER.with(|o| o.set(o.get() * 10 + 2));
         ADL_OK
     }
 
@@ -252,11 +266,11 @@ mod tests {
     fn drop_stops_only_a_started_stream_and_always_destroys_the_device() {
         // 2: destroyed without a stop. 12: stopped first, then destroyed.
         for (started, expected) in [(false, 2), (true, 12)] {
-            ORDER.store(0, Ordering::SeqCst);
+            ORDER.with(|o| o.set(0));
             let mut stream = stream_at(0);
             stream.started = started;
             drop(stream);
-            assert_eq!(ORDER.load(Ordering::SeqCst), expected);
+            assert_eq!(ORDER.with(Cell::get), expected);
         }
     }
 

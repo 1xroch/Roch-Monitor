@@ -6,24 +6,105 @@
 //! Read-only. Only the backend's initialise, capability and telemetry reads are called; none of its
 //! setters are reachable from here.
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use roch_core::{GpuBackend, GpuCapabilities, GpuTelemetry, VoltageControlStyle};
+use roch_core::{GpuBackend, GpuCapabilities, GpuDevice, GpuError, GpuTelemetry, VoltageControlStyle};
 
 use crate::engine::{Batch, Source};
 use crate::model::{DeviceInfo, DeviceKind, Group, SensorInfo};
 
-type Maker = fn() -> Box<dyn GpuBackend>;
+/// Concrete vendor dispatch (no `dyn GpuBackend` vtable), so fat LTO dead-strips every overclocking,
+/// V/F curve, fan-curve and reset setter from the vendored GPU backends in Roch Monitor.
+enum GpuDriver {
+    #[cfg(windows)]
+    Nvidia(Box<roch_nvidia::NvidiaBackend>),
+    #[cfg(windows)]
+    Amd(Box<roch_amd::AmdBackend>),
+    #[cfg(windows)]
+    Intel(Box<roch_intel::IntelBackend>),
+    #[cfg(target_os = "linux")]
+    Amdgpu(Box<roch_amdgpu::AmdgpuBackend>),
+}
+
+impl GpuDriver {
+    fn initialize(&mut self) -> Result<(), GpuError> {
+        match self {
+            #[cfg(windows)]
+            Self::Nvidia(b) => b.initialize(),
+            #[cfg(windows)]
+            Self::Amd(b) => b.initialize(),
+            #[cfg(windows)]
+            Self::Intel(b) => b.initialize(),
+            #[cfg(target_os = "linux")]
+            Self::Amdgpu(b) => b.initialize(),
+        }
+    }
+
+    fn backend_name(&self) -> String {
+        match self {
+            #[cfg(windows)]
+            Self::Nvidia(b) => GpuBackend::backend_name(b.as_ref()),
+            #[cfg(windows)]
+            Self::Amd(b) => GpuBackend::backend_name(b.as_ref()),
+            #[cfg(windows)]
+            Self::Intel(b) => GpuBackend::backend_name(b.as_ref()),
+            #[cfg(target_os = "linux")]
+            Self::Amdgpu(b) => GpuBackend::backend_name(b.as_ref()),
+        }
+    }
+
+    fn devices(&self) -> &[GpuDevice] {
+        match self {
+            #[cfg(windows)]
+            Self::Nvidia(b) => b.devices(),
+            #[cfg(windows)]
+            Self::Amd(b) => b.devices(),
+            #[cfg(windows)]
+            Self::Intel(b) => b.devices(),
+            #[cfg(target_os = "linux")]
+            Self::Amdgpu(b) => b.devices(),
+        }
+    }
+
+    fn read_telemetry(&mut self, gpu: usize) -> Result<GpuTelemetry, GpuError> {
+        match self {
+            #[cfg(windows)]
+            Self::Nvidia(b) => b.read_telemetry(gpu),
+            #[cfg(windows)]
+            Self::Amd(b) => b.read_telemetry(gpu),
+            #[cfg(windows)]
+            Self::Intel(b) => b.read_telemetry(gpu),
+            #[cfg(target_os = "linux")]
+            Self::Amdgpu(b) => b.read_telemetry(gpu),
+        }
+    }
+
+    fn measure_extra_clocks(&mut self, gpu: usize) -> BTreeMap<String, f64> {
+        match self {
+            #[cfg(windows)]
+            Self::Nvidia(b) => b.measure_extra_clocks(gpu),
+            #[cfg(windows)]
+            Self::Amd(b) => b.measure_extra_clocks(gpu),
+            #[cfg(windows)]
+            Self::Intel(b) => b.measure_extra_clocks(gpu),
+            #[cfg(target_os = "linux")]
+            Self::Amdgpu(b) => b.measure_extra_clocks(gpu),
+        }
+    }
+}
+
+type Maker = fn() -> GpuDriver;
 
 #[cfg(windows)]
 const VENDORS: [(&str, Maker); 3] = [
-    ("NVIDIA", || Box::new(roch_nvidia::NvidiaBackend::new())),
-    ("AMD", || Box::new(roch_amd::AmdBackend::new())),
-    ("Intel", || Box::new(roch_intel::IntelBackend::new())),
+    ("NVIDIA", || GpuDriver::Nvidia(Box::new(roch_nvidia::NvidiaBackend::new()))),
+    ("AMD", || GpuDriver::Amd(Box::new(roch_amd::AmdBackend::new()))),
+    ("Intel", || GpuDriver::Intel(Box::new(roch_intel::IntelBackend::new()))),
 ];
 
 #[cfg(target_os = "linux")]
-const VENDORS: [(&str, Maker); 1] = [("AMD", || Box::new(roch_amdgpu::AmdgpuBackend::new()))];
+const VENDORS: [(&str, Maker); 1] = [("AMD", || GpuDriver::Amdgpu(Box::new(roch_amdgpu::AmdgpuBackend::new())))];
 
 #[cfg(not(any(windows, target_os = "linux")))]
 const VENDORS: [(&str, Maker); 0] = [];
@@ -40,14 +121,14 @@ struct Card {
 }
 
 pub struct Gpus {
-    backends: Vec<Box<dyn GpuBackend>>,
+    backends: Vec<GpuDriver>,
     cards: Vec<Card>,
     status: String,
 }
 
 impl Gpus {
     pub fn detect(out: &mut Batch) -> Option<Gpus> {
-        let mut backends: Vec<Box<dyn GpuBackend>> = Vec::new();
+        let mut backends: Vec<GpuDriver> = Vec::new();
         let mut cards = Vec::new();
         let mut tried = Vec::new();
         for (vendor, make) in VENDORS {
@@ -59,17 +140,21 @@ impl Gpus {
             }));
             match outcome {
                 Ok((backend, Ok(()))) if !backend.devices().is_empty() => {
-                    #[cfg(not(target_os = "linux"))]
-                    let mut backend = backend;
                     let slot = backends.len();
                     let devices = backend.devices().to_vec();
+                    // Monitoring only inspects `power_limit_is_offset` (AMD) and `voltage_style`
+                    // (Intel Arc). Deriving those directly avoids calling `capabilities()` on
+                    // every GPU at startup (which queries V/F curves, OCP and voltage rails).
+                    let caps = match vendor {
+                        "AMD" => GpuCapabilities { power_limit_is_offset: true, ..GpuCapabilities::default() },
+                        "Intel" => GpuCapabilities {
+                            voltage_style: VoltageControlStyle::Percent,
+                            ..GpuCapabilities::default()
+                        },
+                        _ => GpuCapabilities::default(),
+                    };
                     for d in devices {
-                        #[cfg(not(target_os = "linux"))]
-                        let caps = backend.capabilities(d.index).unwrap_or_default();
-                        // AMDGPU telemetry expresses power as an offset. Looking up tuning
-                        // capabilities would also capture stock clocks for a later tuning run.
-                        #[cfg(target_os = "linux")]
-                        let caps = GpuCapabilities { power_limit_is_offset: true, ..GpuCapabilities::default() };
+                        let caps = caps.clone();
                         let number = cards.len();
                         let mut detail = Vec::new();
                         if !d.driver_version.is_empty() && d.driver_version != "unknown" {
@@ -129,11 +214,18 @@ fn positive(v: f64) -> f64 {
 /// Decimals Roch GPU gives a supplemental sensor by its unit.
 fn decimals_for(unit: &str) -> u8 {
     match unit {
-        "°C" | "W" | "%" | "GT/s" => 1,
+        "°C" | "W" | "%" | "GT/s" | "MB/s" => 1,
         "V" => 3,
         "A" => 2,
         _ => 0,
     }
+}
+
+/// Parse an NVAPI/NVML performance state string like `"P0"`, `"P2"`, `"P8"` into its numeric level.
+fn parse_pstate(text: &str) -> Option<f64> {
+    let digits = text.trim().strip_prefix('P').or_else(|| text.trim().strip_prefix('p'))?;
+    let n: u32 = digits.parse().ok()?;
+    (n <= 16).then_some(n as f64)
 }
 
 fn put_card(out: &mut Batch, card: &mut Card, t: &GpuTelemetry, extra: &std::collections::BTreeMap<String, f64>) {
@@ -219,14 +311,23 @@ fn put_card(out: &mut Batch, card: &mut Card, t: &GpuTelemetry, extra: &std::col
         out.put(&s("power/tdp", Group::Power, "Total, % of TDP", "%", 1), t.power_percent);
     }
 
-    #[cfg(windows)]
-    let n = t.rail_amps.len();
-    for (i, a) in t.rail_amps.iter().enumerate() {
+    let rail_count = t.rail_amps.len().max(t.rail_volts.len());
+    for i in 0..rail_count {
         #[cfg(windows)]
-        let label = roch_nvidia::power_rail_name(i as i32, n as i32);
+        let label = roch_nvidia::power_rail_name(i as i32, rail_count as i32);
         #[cfg(not(windows))]
         let label = format!("Rail {i}");
-        out.put(&s(&format!("rail{i}"), Group::Current, &label, "A", 2), *a);
+        let amps = t.rail_amps.get(i).copied();
+        let volts = t.rail_volts.get(i).copied();
+        if let Some(a) = amps {
+            out.put(&s(&format!("rail{i}"), Group::Current, &label, "A", 2), a);
+        }
+        if let Some(v) = volts.filter(|v| v.is_finite() && *v > 0.0) {
+            out.put(&s(&format!("rail_v/{i}"), Group::Voltages, &format!("{label} Voltage"), "V", 3), v);
+            if let Some(a) = amps.filter(|a| a.is_finite() && *a >= 0.0) {
+                out.put(&s(&format!("rail_w/{i}"), Group::Power, &format!("{label} Power"), "W", 1), a * v);
+            }
+        }
     }
 
     let fans = t.fan_rpms.len().max(t.fan_percents.len());
@@ -248,13 +349,35 @@ fn put_card(out: &mut Batch, card: &mut Card, t: &GpuTelemetry, extra: &std::col
     let used_label = if card.caps.power_limit_is_offset { "Dedicated VRAM Used" } else { "VRAM Allocated" };
     out.put(&s("vram/used", Group::Memory, used_label, "MB", 0), t.memory_used_mb);
 
+    if let Some(p) = parse_pstate(&t.perf_state) {
+        out.put(&s("pstate", Group::Other, "Performance State", "pstate", 0), p);
+    }
+
+    let hottest_chip = t
+        .supplemental_sensors
+        .iter()
+        .filter(|x| x.key.starts_with("nv:memchip-") && x.value.is_finite())
+        .map(|x| x.value)
+        .reduce(f64::max);
+    let mut memchips_parent_emitted = false;
     for x in &t.supplemental_sensors {
+        let is_memchip = x.key.starts_with("nv:memchip-");
+        if is_memchip && !memchips_parent_emitted {
+            memchips_parent_emitted = true;
+            if let Some(hottest) = hottest_chip {
+                out.put(&s("memchips", Group::Temperatures, "Memory Chips (hottest)", "°C", 1), hottest);
+            }
+        }
         let key = format!("x/{}", x.key.replace([':', ' '], "-"));
         let group = match x.key.as_str() {
-            "amdgpu:vram_usage" | "amdgpu:gtt_usage" => Group::Memory,
+            "amdgpu:vram_usage" | "amdgpu:gtt_usage" | "intel-memory-usage" | "nv:memory-utilization" => Group::Memory,
             _ => Group::for_unit(&x.unit),
         };
-        out.put(&s(&key, group, &x.name, &x.unit, decimals_for(&x.unit)), x.value);
+        let mut info = s(&key, group, &x.name, &x.unit, decimals_for(&x.unit));
+        if is_memchip && hottest_chip.is_some() {
+            info = info.parent("memchips");
+        }
+        out.put(&info, x.value);
     }
     let _ = card.nvidia;
 }
@@ -342,5 +465,66 @@ mod tests {
         poll(&mut card, 540.0, 120.0);
         let later = poll(&mut card, 540.0, 0.0);
         assert!(later.iter().any(|(k, v)| k == "gpu0/clk/domain31" && *v == 0.0));
+    }
+
+    #[test]
+    fn rail_voltages_powers_and_pstate_are_emitted_when_present() {
+        let mut card = Card {
+            backend: 0,
+            index: 0,
+            device: DeviceInfo::new("gpu0", DeviceKind::Gpu, "Test"),
+            caps: GpuCapabilities::default(),
+            nvidia: true,
+            ticking: Default::default(),
+        };
+        let t = GpuTelemetry {
+            rail_amps: vec![16.0, 150.0],
+            rail_volts: vec![12.0, 0.985],
+            perf_state: "P2".into(),
+            ..GpuTelemetry::default()
+        };
+        let mut b = Batch::default();
+        put_card(&mut b, &mut card, &t, &Default::default());
+        let val = |k: &str| b.values.iter().find(|(key, _)| key == k).map(|(_, v)| *v);
+        assert_eq!(val("gpu0/rail0"), Some(16.0));
+        assert_eq!(val("gpu0/rail_v/0"), Some(12.0));
+        assert_eq!(val("gpu0/rail_w/0"), Some(192.0));
+        assert_eq!(val("gpu0/rail1"), Some(150.0));
+        assert_eq!(val("gpu0/rail_v/1"), Some(0.985));
+        assert!((val("gpu0/rail_w/1").unwrap() - 147.75).abs() < 1e-9);
+        assert_eq!(val("gpu0/pstate"), Some(2.0));
+        assert_eq!(parse_pstate("P0"), Some(0.0));
+        assert_eq!(parse_pstate("P8"), Some(8.0));
+        assert_eq!(parse_pstate(""), None);
+    }
+
+    #[test]
+    fn memory_chips_fold_under_hottest_parent_and_vram_usage_groups_under_memory() {
+        let mut card = Card {
+            backend: 0,
+            index: 0,
+            device: DeviceInfo::new("gpu0", DeviceKind::Gpu, "Test"),
+            caps: GpuCapabilities::default(),
+            nvidia: true,
+            ticking: Default::default(),
+        };
+        let t = GpuTelemetry {
+            supplemental_sensors: vec![
+                roch_core::SupplementalSensor::new("nv:memory-utilization", "VRAM usage", "%", 19.5),
+                roch_core::SupplementalSensor::new("intel-memory-usage", "Intel VRAM usage", "%", 11.0),
+                roch_core::SupplementalSensor::new("nv:memchip-a0", "Memory chip A0", "°C", 50.0),
+                roch_core::SupplementalSensor::new("nv:memchip-b2", "Memory chip B2", "°C", 54.0),
+            ],
+            ..GpuTelemetry::default()
+        };
+        let mut b = Batch::default();
+        put_card(&mut b, &mut card, &t, &Default::default());
+        let info = |k: &str| b.sensors.iter().find(|s| s.key == k).unwrap();
+        let val = |k: &str| b.values.iter().find(|(key, _)| key == k).map(|(_, v)| *v);
+        assert_eq!(info("gpu0/x/nv-memory-utilization").group, Group::Memory);
+        assert_eq!(info("gpu0/x/intel-memory-usage").group, Group::Memory);
+        assert_eq!(val("gpu0/memchips"), Some(54.0));
+        assert_eq!(info("gpu0/x/nv-memchip-a0").parent.as_deref(), Some("gpu0/memchips"));
+        assert_eq!(info("gpu0/x/nv-memchip-b2").parent.as_deref(), Some("gpu0/memchips"));
     }
 }

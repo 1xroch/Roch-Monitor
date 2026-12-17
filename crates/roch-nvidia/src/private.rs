@@ -346,6 +346,9 @@ pub fn blackwell_map_confirmed(edge_raw: u32, gpu_temperature_c: f64) -> bool {
 /// the public temperature (a maximum of on-die sensors cannot sit under the edge; the 10 °C allows
 /// for the public reading's lag while the card cools).
 pub fn blackwell_hotspot(raw: u32, gpu_temperature_c: f64) -> Option<f64> {
+    if raw == u32::MAX || poisoned(raw) {
+        return None;
+    }
     let c = RegisterDecode::Q8_8.celsius(raw);
     (c > 0.0 && c < 150.0 && c + 10.0 >= gpu_temperature_c).then_some(c)
 }
@@ -571,6 +574,21 @@ pub fn read_memory_chips(layout: &MemoryLayout, read: impl Fn(u32) -> Option<u32
 /// words are not chip temperatures.
 pub fn memory_reports_chip_temperatures(nvapi_memory_type: u32) -> bool {
     matches!(nvapi_memory_type, 15 | 16)
+}
+
+/// Confirm per-chip GDDR6X/GDDR7 register readings on non-Blackwell cards (Ada / Ampere) against
+/// NVAPI's memory junction temperature. Every chip must be in a believable range, and the hottest
+/// chip must sit within 8 °C of the reported memory junction so an unexpected register map on an
+/// untested GPU never surfaces bogus chip temperatures.
+pub fn memory_chips_match_junction(chips: &[MemoryChip], memory_junction_c: f64) -> bool {
+    if chips.is_empty() || !memory_junction_c.is_finite() || memory_junction_c <= 0.0 || memory_junction_c >= 150.0 {
+        return false;
+    }
+    if chips.iter().any(|c| !c.celsius.is_finite() || c.celsius <= 0.0 || c.celsius >= 150.0) {
+        return false;
+    }
+    let hottest = chips.iter().map(|c| c.celsius).fold(0.0_f64, f64::max);
+    (hottest - memory_junction_c).abs() <= 8.0
 }
 
 /// RTX 50 by name: "GeForce RTX 50..". The GeForce matters: NVIDIA's workstation Ada cards are
@@ -828,6 +846,45 @@ pub fn parse_curve_raw(b: &[u8], size: usize) -> Vec<(i32, i32)> {
         pts.push((volt_uv / 1000, freq_khz / 1000));
     }
     pts
+}
+
+/// Decode a raw curve buffer of declared `size` keeping hardware slot alignment and full `(µV, kHz)`
+/// precision: empty slots stay `(0, 0)` so indices match the delta table 1-to-1, stopping where
+/// voltage steps back down for the next clock domain and trimming trailing empty slots.
+pub fn parse_curve_raw_slots(b: &[u8], size: usize) -> Vec<(u32, i32)> {
+    let total = MASK_POINTS.min(size.saturating_sub(HEADER_BYTES) / ENTRY_BYTES);
+    let mut pts = Vec::with_capacity(total);
+    let mut last_uv = 0;
+    for i in 0..total {
+        let off = HEADER_BYTES + i * ENTRY_BYTES;
+        let freq_khz = rd_i32(b, off + 4);
+        let volt_uv = rd_i32(b, off + 8);
+        if volt_uv <= 0 || freq_khz <= 0 {
+            pts.push((0, 0));
+            continue;
+        }
+        if volt_uv < last_uv {
+            break;
+        }
+        last_uv = volt_uv;
+        pts.push((volt_uv as u32, freq_khz));
+    }
+    while pts.last() == Some(&(0, 0)) {
+        pts.pop();
+    }
+    pts
+}
+
+/// Like [`read_curve_raw`] but returns slot-aligned `(voltage µV, frequency kHz)` entries.
+pub fn read_curve_raw_slots(h: GpuHandle, mask: &[u32; 4], gpu_entries: usize, version: u32) -> (i32, Vec<(u32, i32)>) {
+    let Some(f) = raw(id::GPU_GET_VFP_CURVE) else { return (-1, Vec::new()) };
+    let size = curve_table_size(gpu_entries);
+    let mut b = curve_request(size, version, mask);
+    let status = invoke(f, h, &mut b);
+    if status != 0 {
+        return (status, Vec::new());
+    }
+    (status, parse_curve_raw_slots(b.bytes(), size))
 }
 
 /// `ReadCurveRaw` with the default trailing layout (23 entries, 1064-word tail).
@@ -1172,7 +1229,11 @@ pub fn dump_rail_status(h: GpuHandle) -> Vec<(i32, String)> {
 
 /// `ReadVoltRails`: every rail the GPU reports. Empty when unsupported.
 pub fn read_volt_rails(h: GpuHandle) -> Vec<VoltRail> {
-    let mask = read_rail_mask(h);
+    read_volt_rails_with_mask(h, read_rail_mask(h))
+}
+
+/// Like [`read_volt_rails`] using an already-probed rail mask.
+pub fn read_volt_rails_with_mask(h: GpuHandle, mask: u32) -> Vec<VoltRail> {
     if mask == 0 {
         return Vec::new();
     }
@@ -1192,8 +1253,7 @@ pub fn read_volt_rails(h: GpuHandle) -> Vec<VoltRail> {
 /// buffer is zeroes, and writing it set the other rail back to no offset and zeroed fields the driver
 /// validates, all under a status that reads as this rail's success. So a failed read is returned as
 /// the status and nothing is written, as the OCP write already does.
-fn write_rail_fields(h: GpuHandle, rail: i32, fields: &[usize], offset_uv: i32) -> i32 {
-    let mask = read_rail_mask(h);
+fn write_rail_fields(h: GpuHandle, mask: u32, rail: i32, fields: &[usize], offset_uv: i32) -> i32 {
     let Some(slot) = rail_slot(mask, rail) else { return -1 };
     let (Some(set), Some(get)) = (raw(FN_VOLT_RAILS_SET_CONTROL), raw(FN_VOLT_RAILS_GET_CONTROL)) else {
         return -1;
@@ -1217,7 +1277,11 @@ fn write_rail_fields(h: GpuHandle, rail: i32, fields: &[usize], offset_uv: i32) 
 /// may drop to. One field, unlike the maximum: verified by moving NVVDD's floor 800 → 850 mV and
 /// back with MSVDD's floor unmoved. Returns the NVAPI status; -1 when unavailable.
 pub fn write_volt_rail_min_offset(h: GpuHandle, rail: i32, offset_uv: i32) -> i32 {
-    write_rail_fields(h, rail, &[CONTROL_MIN_OFFSET], offset_uv)
+    write_volt_rail_min_offset_with_mask(h, read_rail_mask(h), rail, offset_uv)
+}
+
+pub fn write_volt_rail_min_offset_with_mask(h: GpuHandle, mask: u32, rail: i32, offset_uv: i32) -> i32 {
+    write_rail_fields(h, mask, rail, &[CONTROL_MIN_OFFSET], offset_uv)
 }
 
 /// `WriteVoltRailMaxOffset`: signed µV offset on a rail's maximum, primary and alternate together —
@@ -1225,7 +1289,11 @@ pub fn write_volt_rail_min_offset(h: GpuHandle, rail: i32, offset_uv: i32) -> i3
 /// Read-modify-write, so every reserved field the driver validates goes back as it arrived.
 /// Returns the NVAPI status; -1 when unavailable.
 pub fn write_volt_rail_max_offset(h: GpuHandle, rail: i32, offset_uv: i32) -> i32 {
-    write_rail_fields(h, rail, &[CONTROL_MAX_OFFSET, CONTROL_ALT_MAX_OFFSET], offset_uv)
+    write_volt_rail_max_offset_with_mask(h, read_rail_mask(h), rail, offset_uv)
+}
+
+pub fn write_volt_rail_max_offset_with_mask(h: GpuHandle, mask: u32, rail: i32, offset_uv: i32) -> i32 {
+    write_rail_fields(h, mask, rail, &[CONTROL_MAX_OFFSET, CONTROL_ALT_MAX_OFFSET], offset_uv)
 }
 
 // ================================================================== OCP current limits
@@ -1488,18 +1556,72 @@ pub fn parse_power_rails(w: &[i32], entry0: usize, stride: usize) -> Vec<PowerRa
     out
 }
 
+/// Probe which `(POWER_SHAPES index, channel bitmask)` this card accepts.
+///
+/// Trying [`POWER_CHANNEL_MASK`] (`0xBF`) first matches RTX 5070 Ti in one call. Cards whose valid
+/// channel bits differ (e.g. an RTX 4070 Ti accepts `0x000C167B` and rejects bit 2 in `0xBF`) fall
+/// back to probing individual channel bits `0..32` once and combining every accepted bit.
+pub fn probe_power_shape_and_mask(h: GpuHandle) -> Option<(usize, u32)> {
+    for (idx, &(size, entry0, stride)) in POWER_SHAPES.iter().enumerate() {
+        let (st, w) = call_raw(h, FN_POWER_MONITOR_STATUS, size, 1, Some(0x04), POWER_CHANNEL_MASK);
+        if st == 0 && !w.is_empty() && !parse_power_rails(&w, entry0, stride).is_empty() {
+            return Some((idx, POWER_CHANNEL_MASK));
+        }
+    }
+    for (idx, &(size, entry0, stride)) in POWER_SHAPES.iter().enumerate() {
+        let mut mask = 0u32;
+        for bit in 0..32u32 {
+            let single = 1u32 << bit;
+            let (st, w) = call_raw(h, FN_POWER_MONITOR_STATUS, size, 1, Some(0x04), single);
+            if st == 0 && !w.is_empty() {
+                mask |= single;
+            }
+        }
+        if mask == 0 {
+            continue;
+        }
+        let (st, w) = call_raw(h, FN_POWER_MONITOR_STATUS, size, 1, Some(0x04), mask);
+        if st == 0 && !w.is_empty() && !parse_power_rails(&w, entry0, stride).is_empty() {
+            return Some((idx, mask));
+        }
+    }
+    None
+}
+
+/// Read power-monitor channels using a previously probed `(shape_idx, mask)`.
+pub fn read_power_rails_with_mask(h: GpuHandle, shape_idx: usize, mask: u32) -> Vec<PowerRail> {
+    let Some(&(size, entry0, stride)) = POWER_SHAPES.get(shape_idx) else {
+        return Vec::new();
+    };
+    if mask == 0 {
+        return Vec::new();
+    }
+    let (st, w) = call_raw(h, FN_POWER_MONITOR_STATUS, size, 1, Some(0x04), mask);
+    if st == 0 && !w.is_empty() { parse_power_rails(&w, entry0, stride) } else { Vec::new() }
+}
+
 /// `ReadPowerRails`: every power-monitor channel, decoded. Read-only. Empty when neither shape
 /// answers with a channel.
 pub fn read_power_rails(h: GpuHandle) -> Vec<PowerRail> {
-    for (size, entry0, stride) in POWER_SHAPES {
-        let (st, w) = call_raw(h, FN_POWER_MONITOR_STATUS, size, 1, Some(0x04), POWER_CHANNEL_MASK);
-        if st != 0 || w.is_empty() {
-            continue;
-        }
-        let out = parse_power_rails(&w, entry0, stride);
+    let Some((idx, mask)) = probe_power_shape_and_mask(h) else {
+        return Vec::new();
+    };
+    read_power_rails_with_mask(h, idx, mask)
+}
+
+/// Like [`read_power_rails`], remembering the winning `(shape_idx, mask)` across calls so later
+/// polls do not probe rejected layouts or masks again.
+pub fn read_power_rails_cached(h: GpuHandle, probe_hint: &mut Option<(usize, u32)>) -> Vec<PowerRail> {
+    if let Some((idx, mask)) = *probe_hint {
+        let out = read_power_rails_with_mask(h, idx, mask);
         if !out.is_empty() {
             return out;
         }
+        *probe_hint = None;
+    }
+    if let Some((idx, mask)) = probe_power_shape_and_mask(h) {
+        *probe_hint = Some((idx, mask));
+        return read_power_rails_with_mask(h, idx, mask);
     }
     Vec::new()
 }
@@ -1521,12 +1643,29 @@ const ADC_VOLTAGE: usize = 0x04;
 pub const ADC_CHANNEL_MSVDD: usize = 0;
 pub const ADC_CHANNEL_NVVDD: usize = 1;
 
-/// Decode an ADC buffer into µV per rail index ([`RAIL_NVVDD`]/[`RAIL_MSVDD`]).
+/// Decode an ADC buffer into µV per rail index ([`RAIL_NVVDD`]/[`RAIL_MSVDD`]) for a two-rail
+/// card (`mask == 0x3`). See [`parse_rail_voltages_for_mask`] for single-rail cards.
 pub fn parse_rail_voltages(b: &[u8]) -> BTreeMap<i32, u32> {
+    parse_rail_voltages_for_mask(b, (1 << RAIL_NVVDD) | (1 << RAIL_MSVDD))
+}
+
+/// Decode an ADC buffer into µV per rail index, accounting for which rails exist in `mask`.
+///
+/// On dual-rail cards (RTX 50, `mask == 0b11`) channel 0 tracks MSVDD and channel 1 tracks NVVDD.
+/// On single-rail Ada/Ampere cards (`mask == 0b01`, only NVVDD present) the sole live ADC reading
+/// sits in channel 0 and belongs to NVVDD rather than MSVDD.
+pub fn parse_rail_voltages_for_mask(b: &[u8], mask: u32) -> BTreeMap<i32, u32> {
     let mut found = BTreeMap::new();
-    for (channel, rail) in [(ADC_CHANNEL_MSVDD, RAIL_MSVDD), (ADC_CHANNEL_NVVDD, RAIL_NVVDD)] {
+    let has_nvvdd = mask & (1 << RAIL_NVVDD) != 0;
+    let has_msvdd = mask & (1 << RAIL_MSVDD) != 0;
+    let pairs: &[(usize, i32)] = match (has_nvvdd, has_msvdd) {
+        (true, false) => &[(0, RAIL_NVVDD)],
+        (false, true) => &[(0, RAIL_MSVDD)],
+        _ => &[(ADC_CHANNEL_MSVDD, RAIL_MSVDD), (ADC_CHANNEL_NVVDD, RAIL_NVVDD)],
+    };
+    for &(channel, rail) in pairs {
         let off = ADC_ENTRY0 + channel * ADC_STRIDE + ADC_VOLTAGE;
-        if off + 4 > ADC_SIZE {
+        if off + 4 > ADC_SIZE || off + 4 > b.len() {
             continue;
         }
         let uv = rd_u32(b, off);
@@ -1539,8 +1678,12 @@ pub fn parse_rail_voltages(b: &[u8]) -> BTreeMap<i32, u32> {
 
 /// `ReadRailVoltagesUv`: measured voltage per rail index, in µV. Empty when the family is absent.
 pub fn read_rail_voltages_uv(h: GpuHandle) -> BTreeMap<i32, u32> {
+    read_rail_voltages_uv_with_mask(h, read_rail_mask(h))
+}
+
+/// Like [`read_rail_voltages_uv`] using an already-probed rail mask.
+pub fn read_rail_voltages_uv_with_mask(h: GpuHandle, mask: u32) -> BTreeMap<i32, u32> {
     let Some(f) = raw(FN_VOLT_ADC) else { return BTreeMap::new() };
-    let mask = read_rail_mask(h);
     if mask == 0 {
         return BTreeMap::new();
     }
@@ -1549,7 +1692,7 @@ pub fn read_rail_voltages_uv(h: GpuHandle) -> BTreeMap<i32, u32> {
     if invoke(f, h, &mut b) != 0 {
         return BTreeMap::new();
     }
-    parse_rail_voltages(b.bytes())
+    parse_rail_voltages_for_mask(b.bytes(), mask)
 }
 
 // ================================================================== clock domains (XBAR/SYS/video)
@@ -2152,10 +2295,13 @@ mod tests {
         assert!(!blackwell_map_confirmed(0, 0.5));
         assert_eq!(blackwell_hotspot(0x4000_25B0, 30.0), Some(37.6875));
         assert_eq!(blackwell_hotspot(0x4000_5608, 69.0), Some(86.03125));
-        // 0 and 255 C are "no reading" markers; a maximum far below the edge is not a hot spot.
+        // 0 and 255 C are "no reading" markers; poisoned/0xFFFF_FFFF words and readings far below
+        // the edge are rejected as well.
         assert_eq!(blackwell_hotspot(0, 30.0), None);
         assert_eq!(blackwell_hotspot(0xFF00, 30.0), None);
         assert_eq!(blackwell_hotspot(0x1000, 30.0), None);
+        assert_eq!(blackwell_hotspot(0xBADF_25B0, 30.0), None);
+        assert_eq!(blackwell_hotspot(u32::MAX, 30.0), None);
     }
 
     fn put(b: &mut [u8], off: usize, v: i32) {
@@ -2224,6 +2370,12 @@ mod tests {
         point(&mut b, 127, 515, 405); // next domain starting: stop
         let pts = parse_curve_raw(&b, size);
         assert_eq!(pts, vec![(450, 800), (500, 900), (1090, 2800), (1240, 3100)]);
+        let slots = parse_curve_raw_slots(&b, size);
+        assert_eq!(slots.len(), 127);
+        assert_eq!(slots[0], (450_000, 800_000));
+        assert_eq!(slots[1], (0, 0), "empty slot preserves hardware index");
+        assert_eq!(slots[2], (500_000, 900_000));
+        assert_eq!(slots[126], (1_240_000, 3_100_000));
         assert!(parse_curve_raw(&b, 10).is_empty(), "undersized declared buffer is safe");
 
         // The struct reader stops at 103 points.
@@ -2412,11 +2564,27 @@ mod tests {
         put(&mut b, ADC_ENTRY0 + ADC_CHANNEL_MSVDD * ADC_STRIDE + 4, 800_000);
         put(&mut b, ADC_ENTRY0 + ADC_CHANNEL_NVVDD * ADC_STRIDE + 4, 794_000);
         let v = parse_rail_voltages(&b);
-        assert_eq!(v.get(&RAIL_MSVDD), Some(&800_000), "channel 0 is MSVDD");
-        assert_eq!(v.get(&RAIL_NVVDD), Some(&794_000), "channel 1 is NVVDD");
+        assert_eq!(v.get(&RAIL_MSVDD), Some(&800_000), "channel 0 is MSVDD on dual-rail cards");
+        assert_eq!(v.get(&RAIL_NVVDD), Some(&794_000), "channel 1 is NVVDD on dual-rail cards");
+        // Single-rail Ada card (rail_mask == 0x1): channel 0 is NVVDD, not MSVDD.
+        let single = parse_rail_voltages_for_mask(&b, 1 << RAIL_NVVDD);
+        assert_eq!(single.get(&RAIL_NVVDD), Some(&800_000), "single-rail channel 0 maps to NVVDD");
+        assert_eq!(single.get(&RAIL_MSVDD), None, "single-rail card reports no MSVDD");
         put(&mut b, ADC_ENTRY0 + 4, 2_000_000);
         put(&mut b, ADC_ENTRY0 + ADC_STRIDE + 4, -1);
         assert!(parse_rail_voltages(&b).is_empty(), "implausible readings dropped");
+    }
+
+    #[test]
+    fn memory_chips_confirm_against_junction_temperature() {
+        let chip = |label: &str, c: f64| MemoryChip { label: label.into(), back: None, celsius: c };
+        let good = [chip("A0", 52.0), chip("B1", 56.0), chip("C3", 54.0)];
+        assert!(memory_chips_match_junction(&good, 58.0));
+        assert!(memory_chips_match_junction(&good, 56.0));
+        assert!(!memory_chips_match_junction(&good, 70.0), "14 C gap rejects unconfirmed map");
+        assert!(!memory_chips_match_junction(&good, 0.0), "missing junction cannot confirm");
+        assert!(!memory_chips_match_junction(&[], 56.0), "empty chip list cannot confirm");
+        assert!(!memory_chips_match_junction(&[chip("A0", 0.0), chip("B0", 56.0)], 56.0), "bogus 0 C chip rejected");
     }
 
     #[test]

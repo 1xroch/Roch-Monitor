@@ -262,6 +262,10 @@ impl Source for IntelMchbar {
         "MCHBAR"
     }
 
+    fn warmup_interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(230))
+    }
+
     fn poll(&mut self, out: &mut Batch) {
         out.device(self.cpu.clone());
         out.device(self.memory.clone());
@@ -293,6 +297,7 @@ impl Source for IntelMchbar {
         if let Some(unit) = self.read(RAPL_UNIT).filter(|&u| u != 0) {
             let pkg = self.rapl(0, RAPL_PACKAGE, unit);
             let cores = self.rapl(1, RAPL_CORES, unit);
+            let uncore = if pkg.is_finite() && cores.is_finite() { (pkg - cores).max(0.0) } else { f64::NAN };
             out.put(
                 &SensorInfo::new(CPU, "power/package", Group::Power, "CPU Package Power", "W", 1)
                     .source("RAPL energy counter, MCHBAR 0x593C"),
@@ -302,6 +307,11 @@ impl Source for IntelMchbar {
                 &SensorInfo::new(CPU, "power/cores", Group::Power, "IA Cores Power", "W", 1)
                     .source("RAPL energy counter, MCHBAR 0x5928"),
                 cores,
+            );
+            out.put(
+                &SensorInfo::new(CPU, "power/uncore", Group::Power, "CPU Uncore / Rest-of-Chip Power", "W", 1)
+                    .source("RAPL Package − IA Cores (MCHBAR 0x593C − 0x5928)"),
+                uncore,
             );
         }
 

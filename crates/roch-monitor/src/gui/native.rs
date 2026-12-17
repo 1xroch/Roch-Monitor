@@ -4,15 +4,17 @@
 
 use std::path::Path;
 
-pub fn drag_title(ui: &mut eframe::egui::Ui, title: eframe::egui::RichText) {
+pub fn drag_title(ui: &mut eframe::egui::Ui, title: eframe::egui::RichText) -> eframe::egui::Response {
     use eframe::egui::{Label, PointerButton, Sense, ViewportCommand};
-    let label = Label::new(title);
+    let label = Label::new(title).truncate();
     if cfg!(target_os = "linux") {
-        if ui.add(label.sense(Sense::drag())).drag_started_by(PointerButton::Primary) {
+        let response = ui.add(label.sense(Sense::drag()));
+        if response.drag_started_by(PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
+        response
     } else {
-        ui.add(label);
+        ui.add(label)
     }
 }
 
@@ -112,6 +114,21 @@ fn title_of(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
 pub fn apply_opacity(_opacity: f32) -> bool {
     true
 }
+
+/// Ask Windows to trim cold startup pages out of this process's working set once the window has
+/// settled or hidden to the tray. Zero impact on live polling or responsiveness.
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: safe hint on our own current process pseudo-handle.
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
 
 /// Open Explorer with the file selected (or the folder, for a folder).
 #[cfg(windows)]

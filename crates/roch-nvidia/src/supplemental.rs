@@ -77,6 +77,11 @@ pub struct Already<'a> {
     pub memory: Option<nvapi::MemoryInfo>,
     pub clocks: Option<&'a nvapi::ClockFrequencies>,
     pub limit_flags: Option<u32>,
+    pub pcie: Option<nvml::PcieLink>,
+    pub power_limit_watts: Option<f64>,
+    pub encoder_util: Option<f64>,
+    pub decoder_util: Option<f64>,
+    pub skip_thermal_limit: bool,
 }
 
 /// `NvidiaSupplementalTelemetry.Read`.
@@ -90,6 +95,10 @@ pub fn read(g: GpuHandle, nvml_index: i32, already: Already) -> Vec<Supplemental
             s.add("bus-load", "Bus interface", "%", pct as f64);
         }
     }
+    let enc = already.encoder_util.unwrap_or_else(|| nvml::encoder_utilization(nvml_index));
+    s.add("encoder-load", "Video encoder (NVENC)", "%", enc);
+    let dec = already.decoder_util.unwrap_or_else(|| nvml::decoder_utilization(nvml_index));
+    s.add("decoder-load", "Video decoder (NVDEC)", "%", dec);
     if let Some(m) = already.memory {
         s.add_memory(m.available_dedicated_kb as f64, m.current_available_dedicated_kb as f64);
     }
@@ -99,7 +108,12 @@ pub fn read(g: GpuHandle, nvml_index: i32, already: Already) -> Vec<Supplemental
             s.add("video-clock", "Video clock (reported)", "MHz", video.frequency_khz as f64 / 1000.0);
         }
     }
-    if let Ok(t) = nvapi::thermal_policies_status(g)
+    let power_limit = already.power_limit_watts.unwrap_or_else(|| nvml::power_limit_watts(nvml_index));
+    if power_limit > 0.0 {
+        s.add("power-limit", "GPU power limit", "W", power_limit);
+    }
+    if !already.skip_thermal_limit
+        && let Ok(t) = nvapi::thermal_policies_status(g)
         && let Some(first) = t.first()
     {
         s.add("thermal-limit", "GPU thermal limit", "°C", first.target_c() as f64);
@@ -107,7 +121,8 @@ pub fn read(g: GpuHandle, nvml_index: i32, already: Already) -> Vec<Supplemental
     if let Some(flags) = already.limit_flags {
         s.add_limits(flags);
     }
-    s.add_pcie(&nvml::pcie_link(nvml_index));
+    let pcie = already.pcie.unwrap_or_else(|| nvml::pcie_link(nvml_index));
+    s.add_pcie(&pcie);
     s.0
 }
 

@@ -28,15 +28,45 @@ use std::sync::Arc;
 
 use eframe::egui;
 
+#[cfg(not(windows))]
 const ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon.png");
 #[cfg(windows)]
 pub(crate) const ICO: &[u8] = include_bytes!("../../../../assets/RochMonitor.ico");
 
-/// Decode a PNG to (rgba, width, height).
+/// Decode a PNG to (rgba, width, height) directly via `png` (avoiding pulling in the full `image` crate).
 fn png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
-    Some((img.into_raw(), w, h))
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let pixels = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &[r, g, b] in pixels.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &[g, a] in pixels.as_chunks::<2>().0 {
+                out.extend_from_slice(&[g, g, g, a]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in pixels {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((rgba, info.width, info.height))
 }
 
 /// The frame of an .ico closest to `size` px, decoded (Roch GPU's `ico_frame_rgba`). Only
@@ -72,7 +102,11 @@ pub(crate) fn ico_frame_rgba(ico: &[u8], size: u32) -> Option<(Vec<u8>, u32, u32
 }
 
 fn window_icon() -> Arc<egui::IconData> {
-    Arc::new(png_rgba(ICON_PNG).map_or_else(egui::IconData::default, |(rgba, width, height)| egui::IconData {
+    #[cfg(windows)]
+    let decoded = ico_frame_rgba(ICO, 48);
+    #[cfg(not(windows))]
+    let decoded = png_rgba(ICON_PNG);
+    Arc::new(decoded.map_or_else(egui::IconData::default, |(rgba, width, height)| egui::IconData {
         rgba,
         width,
         height,
@@ -91,6 +125,9 @@ pub fn run(args: &[String]) -> i32 {
     // `--minimized`: start in the tray, which is how Start with Windows launches it.
     let minimized = cfg!(windows) && args.iter().any(|a| a == "--minimized") && open_settings.is_none();
     let size = settings.window_size.unwrap_or([1060.0, 920.0]);
+    // Start sensor threads, font disk reads and driver probes BEFORE eframe creates the
+    // Win32/OpenGL window so they overlap with GL context creation.
+    let preboot = app::PreBoot::start(&sys, &settings, options);
     let icon = window_icon();
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -115,12 +152,16 @@ pub fn run(args: &[String]) -> i32 {
         "Roch Monitor",
         native,
         Box::new(move |cc| {
-            // The first frame draws with these; the app re-applies whenever Settings changes them.
+            // The first frame draws with these; the app re-applies only when Settings changes them.
+            let mut preboot = preboot;
+            preboot.wait_fonts();
             let a = &settings.appearance;
+            let sys_dark = appearance::system_dark();
+            let dark = a.theme.is_dark(sys_dark);
             theme::install_fonts(&cc.egui_ctx, &a.font_family);
-            theme::apply(&cc.egui_ctx, a, a.theme.is_dark(appearance::system_dark()));
+            theme::apply(&cc.egui_ctx, a, dark);
             cc.egui_ctx.set_zoom_factor(a.ui_scale);
-            let mut app = app::MonitorApp::new(&cc.egui_ctx, sys, settings, options);
+            let mut app = app::MonitorApp::from_preboot(&cc.egui_ctx, sys, settings, options, preboot, dark, sys_dark);
             app.set_icon(icon);
             if let Some(page) = open_settings {
                 app.open_settings(&cc.egui_ctx, page);

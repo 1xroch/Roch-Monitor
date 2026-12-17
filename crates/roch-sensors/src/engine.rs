@@ -59,6 +59,14 @@ impl Batch {
     pub fn status(&mut self, status: impl Into<String>) {
         self.status = Some(status.into());
     }
+
+    pub fn clear(&mut self) {
+        self.devices.clear();
+        self.guest_devices.clear();
+        self.sensors.clear();
+        self.values.clear();
+        self.status = None;
+    }
 }
 
 /// A sensor source: one transport, or one family of readings that share a transport.
@@ -75,6 +83,12 @@ pub trait Source: Send {
     }
 
     fn fast_poll(&mut self, _out: &mut Batch) {}
+
+    /// Shorter sleep after the very first poll for rate-counter sources (PDH, APERF, RAPL, network)
+    /// that need two samples separated by >200 ms to produce their initial reading.
+    fn warmup_interval(&self) -> Option<Duration> {
+        None
+    }
 
     /// True once a source's backing helper has exited and cannot produce further readings.
     fn is_finished(&self) -> bool {
@@ -166,9 +180,9 @@ impl State {
         }
     }
 
-    fn apply(&mut self, source: usize, batch: Batch, epoch: Instant, fast: bool) {
+    fn apply(&mut self, source: usize, batch: &mut Batch, epoch: Instant, fast: bool) {
         let now = Instant::now();
-        for d in batch.devices {
+        for d in batch.devices.drain(..) {
             match self.devices.iter_mut().find(|e| e.id == d.id) {
                 Some(existing) => {
                     if *existing != d {
@@ -182,13 +196,13 @@ impl State {
                 }
             }
         }
-        for d in batch.guest_devices {
+        for d in batch.guest_devices.drain(..) {
             if !self.devices.iter().any(|e| e.id == d.id) {
                 self.devices.push(d);
                 self.layout_revision += 1;
             }
         }
-        for s in batch.sensors {
+        for s in batch.sensors.drain(..) {
             if !self.index.contains_key(&s.key) {
                 self.index.insert(s.key.clone(), self.sensors.len());
                 self.sensors.push(SensorRow {
@@ -201,7 +215,7 @@ impl State {
             }
         }
         let t = now.duration_since(epoch).as_secs_f32();
-        for (key, value) in batch.values {
+        for (key, value) in batch.values.drain(..) {
             let Some(&i) = self.index.get(&key) else { continue };
             let row = &mut self.sensors[i];
             if fast {
@@ -214,7 +228,7 @@ impl State {
                 }
             }
         }
-        if let (Some(status), Some(src)) = (batch.status, self.sources.get_mut(source)) {
+        if let (Some(status), Some(src)) = (batch.status.take(), self.sources.get_mut(source)) {
             src.status = status;
         }
         if !fast {
@@ -321,8 +335,10 @@ impl Engine {
             }
         };
         let shared = self.shared.clone();
+        let stack = if name == "Graphics" { 512 * 1024 } else { 256 * 1024 };
         match std::thread::Builder::new()
             .name(format!("Roch Monitor: {name}"))
+            .stack_size(stack)
             .spawn(move || run_source(index, factory, &shared))
         {
             Ok(handle) => self.threads.push(handle),
@@ -397,7 +413,7 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
         Ok(None) => {
             let status = first.status.take().unwrap_or_else(|| "Not present on this machine.".into());
             let mut st = shared.lock();
-            st.apply(index, first, shared.epoch, false);
+            st.apply(index, &mut first, shared.epoch, false);
             if let Some(s) = st.sources.get_mut(index) {
                 s.status = status;
                 s.failed = true;
@@ -415,18 +431,22 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
             return;
         }
     };
-    shared.lock().apply(index, first, shared.epoch, false);
+    shared.lock().apply(index, &mut first, shared.epoch, false);
 
+    let mut batch = first;
+    let mut fast_batch = Batch::default();
     let mut next = Instant::now();
+    let mut polls: u64 = 0;
     while !shared.stopping() {
         let started = Instant::now();
-        let mut batch = Batch::default();
+        batch.clear();
         let polled = catch_unwind(AssertUnwindSafe(|| source.poll(&mut batch)));
         let took = started.elapsed();
+        polls += 1;
         {
             let mut st = shared.lock();
             match polled {
-                Ok(()) => st.apply(index, batch, shared.epoch, false),
+                Ok(()) => st.apply(index, &mut batch, shared.epoch, false),
                 Err(_) => {
                     if let Some(s) = st.sources.get_mut(index) {
                         s.status = format!("Stopped: {} panicked while reading.", source.name());
@@ -448,6 +468,16 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
         }
 
         let interval = shared.interval();
+        if polls == 1
+            && let Some(warmup) = source.warmup_interval()
+            && warmup < interval
+        {
+            let base = Instant::now();
+            let until = base + warmup;
+            sleep_until(shared, base, until, true);
+            next = Instant::now();
+            continue;
+        }
         let base = next;
         next += interval;
         let now = Instant::now();
@@ -462,9 +492,9 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
                 if shared.stopping() || Instant::now() >= next.min(base + shared.interval()) {
                     break;
                 }
-                let mut b = Batch::default();
-                if catch_unwind(AssertUnwindSafe(|| source.fast_poll(&mut b))).is_ok() {
-                    shared.lock().apply(index, b, shared.epoch, true);
+                fast_batch.clear();
+                if catch_unwind(AssertUnwindSafe(|| source.fast_poll(&mut fast_batch))).is_ok() {
+                    shared.lock().apply(index, &mut fast_batch, shared.epoch, true);
                 } else {
                     let mut st = shared.lock();
                     if let Some(s) = st.sources.get_mut(index) {

@@ -73,6 +73,69 @@ fn boxed<S: Source + 'static>(s: Option<S>) -> Option<Box<dyn Source>> {
     s.map(|s| Box::new(s) as Box<dyn Source>)
 }
 
+#[cfg(not(target_os = "linux"))]
+struct MsrSignal(Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>);
+
+#[cfg(not(target_os = "linux"))]
+struct MsrPending {
+    signal: MsrSignal,
+    settled: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl MsrSignal {
+    fn new() -> Self {
+        Self(Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new())))
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    fn pending(&self) -> MsrPending {
+        MsrPending { signal: self.clone_handle(), settled: false }
+    }
+
+    fn settle(&self, available: bool) {
+        let (lock, cv) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(available);
+        cv.notify_all();
+    }
+
+    fn wait(&self, timeout: std::time::Duration) -> bool {
+        let (lock, cv) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + timeout;
+        while guard.is_none() {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (g, _) = cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        guard.unwrap_or(false)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl MsrPending {
+    fn settle(mut self, available: bool) {
+        self.settled = true;
+        self.signal.settle(available);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for MsrPending {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.signal.settle(false);
+        }
+    }
+}
+
 /// The sources for this machine, each as a factory the engine runs on the source's own thread.
 #[cfg(not(target_os = "linux"))]
 pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
@@ -84,22 +147,41 @@ pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
         let s = sys.clone();
         add("System", Box::new(move |_: &mut Batch| boxed(Some(system_usage::SystemUsage::new(&s)))));
     }
-    // Decided before anything starts, so the counter clocks know whether to stand aside.
+    // Let the "Per-core MSRs" thread open PawnIO once and signal "CPU counters" rather than
+    // loading and verifying IntelMSR.bin synchronously on the UI thread before the engine starts.
     let driver = options.driver;
-    let msr = options.hardware && driver.pawnio() && msr::available(&sys);
+    let msr_signal = MsrSignal::new();
     let smu_clocks = amd_smu::CoreClocksSignal::new();
     if !options.hardware {
+        msr_signal.settle(false);
         smu_clocks.pending().settle(false);
+    } else if !driver.pawnio() {
+        msr_signal.settle(false);
     }
     {
         let s = sys.clone();
         let signal = smu_clocks.clone();
-        add("CPU counters", Box::new(move |b: &mut Batch| boxed(cpu_load::CpuLoad::detect(&s, b, msr, signal))));
+        let msr_wait = msr_signal.clone_handle();
+        add(
+            "CPU counters",
+            Box::new(move |b: &mut Batch| {
+                let msr = msr_wait.wait(std::time::Duration::from_secs(2));
+                boxed(cpu_load::CpuLoad::detect(&s, b, msr, signal))
+            }),
+        );
     }
     if options.hardware {
         let s = sys.clone();
         if driver.pawnio() {
-            add("Per-core MSRs", Box::new(move |b: &mut Batch| boxed(msr::CpuMsr::detect(&s, b))));
+            let pending_msr = msr_signal.pending();
+            add(
+                "Per-core MSRs",
+                Box::new(move |b: &mut Batch| {
+                    let detected = msr::CpuMsr::detect(&s, b);
+                    pending_msr.settle(detected.is_some());
+                    boxed(detected)
+                }),
+            );
         } else {
             add(
                 "Per-core MSRs",

@@ -54,6 +54,7 @@ type DeviceFn = unsafe extern "C" fn(Device) -> i32;
 type ErrorStringFn = unsafe extern "C" fn(i32) -> *const c_char;
 type GetNameFn = unsafe extern "C" fn(Device, *mut c_char, u32) -> i32;
 type GetU32Fn = unsafe extern "C" fn(Device, *mut u32) -> i32;
+type GetUtilFn = unsafe extern "C" fn(Device, *mut u32, *mut u32) -> i32;
 type GetClockFn = unsafe extern "C" fn(Device, i32, *mut u32) -> i32;
 type GetMinMaxPStateFn = unsafe extern "C" fn(Device, i32, i32, *mut u32, *mut u32) -> i32;
 type GetMemoryFn = unsafe extern "C" fn(Device, *mut NvmlMemory) -> i32;
@@ -80,6 +81,10 @@ struct Api {
     get_pci_info: Option<GetPciInfoFn>,
     get_power_usage: Option<GetU32Fn>,
     get_default_power_limit: Option<GetU32Fn>,
+    get_enforced_power_limit: Option<GetU32Fn>,
+    get_power_limit: Option<GetU32Fn>,
+    get_encoder_util: Option<GetUtilFn>,
+    get_decoder_util: Option<GetUtilFn>,
     get_max_clock: Option<GetClockFn>,
     get_min_max_of_pstate: Option<GetMinMaxPStateFn>,
     get_memory_info: Option<GetMemoryFn>,
@@ -115,6 +120,10 @@ fn api() -> Result<&'static Api, &'static String> {
                 get_pci_info: sym(&lib, "nvmlDeviceGetPciInfo_v3"),
                 get_power_usage: sym(&lib, "nvmlDeviceGetPowerUsage"),
                 get_default_power_limit: sym(&lib, "nvmlDeviceGetPowerManagementDefaultLimit"),
+                get_enforced_power_limit: sym(&lib, "nvmlDeviceGetEnforcedPowerLimit"),
+                get_power_limit: sym(&lib, "nvmlDeviceGetPowerManagementLimit"),
+                get_encoder_util: sym(&lib, "nvmlDeviceGetEncoderUtilization"),
+                get_decoder_util: sym(&lib, "nvmlDeviceGetDecoderUtilization"),
                 get_max_clock: sym(&lib, "nvmlDeviceGetMaxClockInfo"),
                 get_min_max_of_pstate: sym(&lib, "nvmlDeviceGetMinMaxClockOfPState"),
                 get_memory_info: sym(&lib, "nvmlDeviceGetMemoryInfo"),
@@ -204,10 +213,13 @@ impl State {
 
 /// Fetch the device and run the call. `Reached` says whether the call itself was made.
 fn attempt(gpu_index: i32, call: &mut dyn FnMut(&Api, Device) -> Result<i32, String>) -> Result<(i32, bool), String> {
+    if gpu_index < 0 {
+        return Err(format!("Invalid NVML GPU index {gpu_index}."));
+    }
     let a = api().map_err(|e| e.clone())?;
     let get = a.get_handle.ok_or_else(|| missing("nvmlDeviceGetHandleByIndex_v2"))?;
     let mut dev: Device = std::ptr::null_mut();
-    // SAFETY: index by value, out-pointer valid.
+    // SAFETY: index validated non-negative, out-pointer valid.
     let r = unsafe { get(gpu_index as u32, &mut dev) };
     if r == SUCCESS { Ok((call(a, dev)?, true)) } else { Ok((r, false)) }
 }
@@ -442,6 +454,47 @@ pub fn default_power_limit_watts(gpu_index: i32) -> f64 {
     if ok && mw > 0 { mw as f64 / 1000.0 } else { f64::NAN }
 }
 
+/// Active enforced power limit in watts (reflects user power-limit adjustments), falling back to
+/// the configured management limit; NaN when NVML cannot say.
+pub fn power_limit_watts(gpu_index: i32) -> f64 {
+    let mut mw = 0u32;
+    let ok = read(gpu_index, |a, dev| {
+        if let Some(f) = a.get_enforced_power_limit {
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut mw) };
+            if r == SUCCESS || session_may_be_stale(r) {
+                return Ok(r);
+            }
+        }
+        let f = a.get_power_limit.ok_or_else(|| missing("nvmlDeviceGetPowerManagementLimit"))?;
+        // SAFETY: valid out-pointer.
+        Ok(unsafe { f(dev, &mut mw) })
+    });
+    if ok && mw > 0 { mw as f64 / 1000.0 } else { f64::NAN }
+}
+
+/// Hardware video encoder (NVENC) utilization in percent, or NaN when unavailable.
+pub fn encoder_utilization(gpu_index: i32) -> f64 {
+    let (mut util, mut period) = (0u32, 0u32);
+    let ok = read(gpu_index, |a, dev| {
+        let f = a.get_encoder_util.ok_or_else(|| missing("nvmlDeviceGetEncoderUtilization"))?;
+        // SAFETY: two valid out-pointers.
+        Ok(unsafe { f(dev, &mut util, &mut period) })
+    });
+    if ok && util <= 100 { util as f64 } else { f64::NAN }
+}
+
+/// Hardware video decoder (NVDEC) utilization in percent, or NaN when unavailable.
+pub fn decoder_utilization(gpu_index: i32) -> f64 {
+    let (mut util, mut period) = (0u32, 0u32);
+    let ok = read(gpu_index, |a, dev| {
+        let f = a.get_decoder_util.ok_or_else(|| missing("nvmlDeviceGetDecoderUtilization"))?;
+        // SAFETY: two valid out-pointers.
+        Ok(unsafe { f(dev, &mut util, &mut period) })
+    });
+    if ok && util <= 100 { util as f64 } else { f64::NAN }
+}
+
 /// Highest graphics clock the driver will report, in MHz; 0 when NVML cannot say. The top of the
 /// clock-range control, so the slider stops where the card does.
 pub fn max_graphics_clock_mhz(gpu_index: i32) -> i32 {
@@ -505,35 +558,142 @@ pub fn pcie_link(gpu_index: i32) -> PcieLink {
     }
 }
 
+/// Live NVML telemetry readings gathered under one mutex lock and one handle lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetrySnapshot {
+    pub power_watts: f64,
+    pub power_limit_watts: f64,
+    pub encoder_util: f64,
+    pub decoder_util: f64,
+    pub pcie: PcieLink,
+}
+
+impl Default for TelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            power_watts: f64::NAN,
+            power_limit_watts: f64::NAN,
+            encoder_util: f64::NAN,
+            decoder_util: f64::NAN,
+            pcie: PcieLink::default(),
+        }
+    }
+}
+
+/// Board power draw, active power limit, NVENC/NVDEC utilization, and live PCIe generation/width
+/// in one lock and handle lookup for the telemetry poll loop (skipping max-link queries that
+/// telemetry ignores and avoiding blocking calls like `nvmlDeviceGetPcieThroughput`).
+pub fn telemetry_snapshot(gpu_index: i32) -> TelemetrySnapshot {
+    let mut snap = TelemetrySnapshot::default();
+    let _ = read(gpu_index, |a, dev| {
+        snap = TelemetrySnapshot::default();
+        if let Some(f) = a.get_power_usage {
+            let mut mw = 0u32;
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut mw) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r == SUCCESS {
+                snap.power_watts = mw as f64 / 1000.0;
+            }
+        }
+        let mut limit_mw = 0u32;
+        let mut limit_ok = false;
+        if let Some(f) = a.get_enforced_power_limit {
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut limit_mw) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            limit_ok = r == SUCCESS && limit_mw > 0;
+        }
+        if !limit_ok && let Some(f) = a.get_power_limit {
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut limit_mw) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            limit_ok = r == SUCCESS && limit_mw > 0;
+        }
+        if limit_ok {
+            snap.power_limit_watts = limit_mw as f64 / 1000.0;
+        }
+        if let Some(f) = a.get_encoder_util {
+            let (mut util, mut period) = (0u32, 0u32);
+            // SAFETY: two valid out-pointers.
+            let r = unsafe { f(dev, &mut util, &mut period) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r == SUCCESS && util <= 100 {
+                snap.encoder_util = util as f64;
+            }
+        }
+        if let Some(f) = a.get_decoder_util {
+            let (mut util, mut period) = (0u32, 0u32);
+            // SAFETY: two valid out-pointers.
+            let r = unsafe { f(dev, &mut util, &mut period) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r == SUCCESS && util <= 100 {
+                snap.decoder_util = util as f64;
+            }
+        }
+        if let Some(f) = a.get_curr_pcie_gen {
+            let mut v = 0u32;
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut v) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r == SUCCESS {
+                snap.pcie.current_generation = v as i32;
+            }
+        }
+        if let Some(f) = a.get_curr_pcie_width {
+            let mut v = 0u32;
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut v) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r == SUCCESS {
+                snap.pcie.current_width = v as i32;
+            }
+        }
+        Ok(SUCCESS)
+    });
+    snap
+}
+
 /// Lowest graphics clock the driver will discuss, in MHz; 0 when it will not say.
 ///
 /// Asked per p-state and reduced to the smallest answer, because no single call reports it: a
 /// 5070 Ti says 495 MHz for P0 and 180 for P8, and refuses several p-states outright. 180 is the
 /// real floor, and the driver accepts it as one.
 pub fn min_graphics_clock_mhz(gpu_index: i32) -> i32 {
-    let mut st = state();
-    if !st.is_available() {
-        return 0;
-    }
-    let Ok(a) = api() else { return 0 };
-    let (Some(get), Some(minmax)) = (a.get_handle, a.get_min_max_of_pstate) else { return 0 };
-    let mut dev: Device = std::ptr::null_mut();
-    // SAFETY: valid out-pointer.
-    if unsafe { get(gpu_index as u32, &mut dev) } != SUCCESS {
-        return 0;
-    }
     let mut best = 0i32;
-    for pstate in 0..=15 {
-        let (mut lo, mut hi) = (0u32, 0u32);
-        // SAFETY: device handle and two valid out-pointers.
-        if unsafe { minmax(dev, CLOCK_GRAPHICS, pstate, &mut lo, &mut hi) } != SUCCESS {
-            continue;
+    let _ = read(gpu_index, |a, dev| {
+        let minmax = a.get_min_max_of_pstate.ok_or_else(|| missing("nvmlDeviceGetMinMaxClockOfPState"))?;
+        best = 0;
+        for pstate in 0..=15 {
+            let (mut lo, mut hi) = (0u32, 0u32);
+            // SAFETY: device handle and two valid out-pointers.
+            let r = unsafe { minmax(dev, CLOCK_GRAPHICS, pstate, &mut lo, &mut hi) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r != SUCCESS {
+                continue;
+            }
+            if lo > 0 && (best == 0 || (lo as i32) < best) {
+                best = lo as i32;
+            }
         }
-        if lo > 0 && (best == 0 || (lo as i32) < best) {
-            best = lo as i32;
-        }
-    }
-    drop(st);
+        Ok(SUCCESS)
+    });
     best
 }
 

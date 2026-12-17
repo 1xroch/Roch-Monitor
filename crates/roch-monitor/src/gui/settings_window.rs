@@ -449,7 +449,7 @@ impl SettingsWindow {
         ui.checkbox(&mut a.group_headings, "Group headings under each device (TEMPERATURES, VOLTAGES, ...)");
         ui.checkbox(&mut a.show_counts, "Sensor counts on device headings");
         ui.checkbox(&mut a.show_details, "Details on device headings (chip, driver, link)");
-        ui.checkbox(&mut a.show_summary, "Machine summary under the title");
+        ui.checkbox(&mut a.show_summary, "Machine summary in the header");
     }
 
     fn window(&mut self, ui: &mut Ui, s: &mut Settings, info: &Context2) {

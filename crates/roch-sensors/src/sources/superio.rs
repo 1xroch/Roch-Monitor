@@ -399,6 +399,7 @@ fn nct668x_intel() -> Vec<Channel> {
         temp("temp/vrm", "VRM MOS", 0x104, Decode::TempWord, (-20.0, 125.0)),
         temp("temp/pch", "PCH", 0x106, Decode::TempWord, (-20.0, 120.0)),
         temp("temp/socket", "CPU Socket", 0x108, Decode::TempWord, (-20.0, 120.0)),
+        noted(temp("temp/t1", "T1", 0x10C, Decode::TempWord, (-20.0, 120.0)), "HWiNFO T1, exact"),
         noted(
             volt("volt/vcore", "Vcore", 0x124, Decode::VoltWord(NCT668X_HALF), (0.40, 1.80)),
             "droops under an all-core load and recovers: the only core rail in the block",
@@ -412,6 +413,8 @@ fn nct668x_intel() -> Vec<Channel> {
             volt("volt/cpuaux", "CPU AUX", 0x12C, Decode::VoltWord(NCT668X_STEP), (0.80, 2.50)),
             "HWiNFO CPU AUX, 4 mV",
         ),
+        noted(volt("volt/vin3", "VIN3", 0x126, Decode::VoltWord(NCT668X_HALF), (0.00, 2.50)), "HWiNFO VIN3, exact"),
+        noted(volt("volt/vin7", "VIN7", 0x12E, Decode::VoltWord(NCT668X_HALF), (0.00, 2.50)), "HWiNFO VIN7, exact"),
         // The supply rails sit behind fixed dividers that put each near 1 V at the ADC; the
         // multipliers are the ones LibreHardwareMonitor documents for this chip, and they land
         // the rails on 12.02, 5.01 and 3.35 V on the bench.
@@ -435,6 +438,7 @@ fn nct668x_z790mpower() -> Vec<Channel> {
         temp("temp/vrm", "VRM MOS", 0x104, Decode::TempWord, (-20.0, 125.0)),
         temp("temp/pch", "PCH", 0x106, Decode::TempWord, (-20.0, 120.0)),
         temp("temp/socket", "CPU Socket", 0x108, Decode::TempWord, (-20.0, 120.0)),
+        noted(temp("temp/t1", "T1", 0x10C, Decode::TempWord, (-20.0, 120.0)), "HWiNFO T1, exact"),
         noted(
             volt("volt/vcore", "Vcore", 0x124, Decode::VoltWord(NCT668X_HALF), (0.40, 1.80)),
             "HWiNFO Vcore 1.274, exact",
@@ -451,6 +455,8 @@ fn nct668x_z790mpower() -> Vec<Channel> {
             volt("volt/cpuaux", "CPU AUX", 0x12C, Decode::VoltWord(NCT668X_STEP), (0.80, 2.50)),
             "HWiNFO CPU AUX 1.792, exact",
         ),
+        noted(volt("volt/vin3", "VIN3", 0x126, Decode::VoltWord(NCT668X_HALF), (0.00, 2.50)), "HWiNFO VIN3, exact"),
+        noted(volt("volt/vin7", "VIN7", 0x12E, Decode::VoltWord(NCT668X_HALF), (0.00, 2.50)), "HWiNFO VIN7, exact"),
         noted(
             volt("volt/12v", "+12V", 0x120, Decode::VoltWord(NCT668X_HALF * 12.0), (10.0, 14.0)),
             "HWiNFO +12V 12.024, exact",
@@ -806,6 +812,13 @@ impl SuperIo {
     /// Read every channel's raw value under one acquisition of the bus. A channel whose port
     /// access failed is `None`, not a byte.
     fn read_raw(&self) -> Option<Vec<Option<u32>>> {
+        // NCT668x sensors sit behind the EC page/index window shared with Roch CPU and MSI Dragon
+        // Power; acquire Global\Access_EC before Global\Access_ISABUS.HTP.Method to match their
+        // lock order and prevent interleaving with multi-step EC mailbox transactions.
+        let _ec = match &self.transport {
+            Transport::Nuvoton(chip, _) if chip.family == Family::Nct668x => Some(mutex::ec().lock(mutex::WAIT_MS)?),
+            _ => None,
+        };
         let _bus = mutex::isa().lock(mutex::WAIT_MS)?;
         let raws = match &self.transport {
             Transport::Nuvoton(chip, io) => {
@@ -814,11 +827,17 @@ impl SuperIo {
                     match chip.family {
                         Family::Nct668x => {
                             // The 0xFF preamble on the page register is required; without it
-                            // every read returns the same byte.
-                            io.outb(chip.base + 4, 0xFF)?;
-                            io.outb(chip.base + 4, (address >> 8) as u8)?;
-                            io.outb(chip.base + 5, address as u8)?;
-                            io.inb(chip.base + 6)
+                            // every read returns the same byte. Write 0xFF back after the read
+                            // (even on error) so other tools checking for a free EC page
+                            // (Roch CPU, MSI Dragon Power) do not see it stuck busy.
+                            let value = (|| -> Option<u8> {
+                                io.outb(chip.base + 4, 0xFF)?;
+                                io.outb(chip.base + 4, (address >> 8) as u8)?;
+                                io.outb(chip.base + 5, address as u8)?;
+                                io.inb(chip.base + 6)
+                            })();
+                            let _ = io.outb(chip.base + 4, 0xFF);
+                            value
                         }
                         Family::Nct679x => {
                             let bank = (address >> 8) as u8;
@@ -938,6 +957,9 @@ mod tests {
         assert!((decode(0x38C0, Decode::VoltWord(NCT668X_STEP)) - 1.816).abs() < 0.001); // CPU AUX
         assert!((decode(0x3EA0, Decode::VoltWord(NCT668X_HALF * 12.0)) - 12.024).abs() < 0.001); // +12V
         assert!((decode(0xD180, Decode::VoltWord(NCT668X_HALF)) - 3.352).abs() < 0.001); // +3.3V
+        assert!((decode(0x3080, Decode::VoltWord(NCT668X_HALF)) - 0.776).abs() < 0.001); // VIN3
+        assert!((decode(0x5E40, Decode::VoltWord(NCT668X_HALF)) - 1.508).abs() < 0.001); // VIN7
+        assert_eq!(decode(0x1F80, Decode::TempWord), 31.5); // T1
         assert_eq!(decode(0x2680, Decode::TempWord), 38.5);
         assert_eq!(decode(0x07F8, Decode::RpmWord), 2040.0);
         assert!((decode(0x99, Decode::DutyByte) - 60.0).abs() < 0.01);

@@ -53,6 +53,7 @@ pub enum Group {
     Memory,
     Throughput,
     Data,
+    Health,
     Link,
     Limiters,
     Errors,
@@ -73,6 +74,7 @@ impl Group {
             Group::Memory => "MEMORY",
             Group::Throughput => "THROUGHPUT",
             Group::Data => "DATA",
+            Group::Health => "HEALTH",
             Group::Link => "LINK",
             Group::Limiters => "LIMITERS",
             Group::Errors => "ERRORS",
@@ -329,6 +331,9 @@ pub fn format_value(value: f64, unit: &str, decimals: u8) -> String {
     if unit == "gen" {
         return format!("Gen {value:.decimals$}");
     }
+    if unit == "pstate" {
+        return format!("P{value:.decimals$}");
+    }
     if unit.is_empty() { format!("{value:.decimals$}") } else { format!("{value:.decimals$} {unit}") }
 }
 
@@ -407,6 +412,8 @@ mod tests {
         assert_eq!(format_value(3.0, "", 0), "3");
         assert_eq!(format_value(5.0, "gen", 0), "Gen 5");
         assert_eq!(format_value(f64::NAN, "gen", 0), "—");
+        assert_eq!(format_value(2.0, "pstate", 0), "P2");
+        assert_eq!(format_value(f64::NAN, "pstate", 0), "—");
         assert_eq!(format_plain(f64::NAN, 2), "");
         assert_eq!(format_plain(1.23456, 3), "1.235");
     }

@@ -369,12 +369,20 @@ mod preview {
                 let rgba = super::render_digits(text, size, fg, bg);
                 // Upscaled 8x with nearest-neighbour, so the pixels can be seen.
                 let scale = 128 / size;
-                let mut big = image::RgbaImage::new(size * scale, size * scale);
-                for (x, y, p) in big.enumerate_pixels_mut() {
-                    let i = (((y / scale) * size + x / scale) * 4) as usize;
-                    *p = image::Rgba([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+                let (w, h) = (size * scale, size * scale);
+                let mut big = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        let src = (((y / scale) * size + x / scale) * 4) as usize;
+                        let dst = ((y * w + x) * 4) as usize;
+                        big[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                    }
                 }
-                big.save(dir.join(format!("{name}-{size}.png"))).unwrap();
+                let file = std::fs::File::create(dir.join(format!("{name}-{size}.png"))).unwrap();
+                let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header().unwrap().write_image_data(&big).unwrap();
             }
         }
         println!("{}", dir.display());

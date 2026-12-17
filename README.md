@@ -1,6 +1,6 @@
-# Roch Monitor 1.0.1
+# Roch Monitor 1.0.2
 
-[![CI](https://github.com/1xroch/Roch-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/1xroch/Roch-monitor/actions/workflows/ci.yml)
+[![CI](https://github.com/1xroch/Roch-Monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/1xroch/Roch-Monitor/actions/workflows/ci.yml)
 
 Roch Monitor is a hardware monitor for Windows and Linux:
 every live reading on the machine, grouped by device, each with its **current, minimum, maximum and
@@ -20,13 +20,20 @@ Like both, it is **read-only**. It changes no setting, and the only writes anywh
 that choose what the next read returns, each documented where it is made. The MSRs are only ever
 read.
 
+## What's new in 1.0.2
+
+- **Cleaner top bar:** removed the redundant `Roch Monitor` label above the CPU name.
+- **Full sensor audit & GPU backend sync:** audited motherboard, CPU, DIMM, and GPU sensors across all sources and synced vendored GPU crates with Roch GPU 1.1.7.
+- **Faster startup and lower overhead:** pre-boot engine/driver/font startup, removed duplicate first-frame font/theme rebuild and redundant UI-thread PawnIO load, deferred tray initialization until after frame 1, faster initial rate-counter warmup, reduced idle CPU/RAM usage, and a smaller release binary.
+- **Repo link consistency:** updated GitHub links and packaging URLs to `1xroch/Roch-Monitor`.
+
 ## Install
 
 - **Windows:** download `RochMonitor.exe` from
-  [Releases](https://github.com/1xroch/Roch-monitor/releases/latest) and run it. See
+  [Releases](https://github.com/1xroch/Roch-Monitor/releases/latest) and run it. See
   [Windows prerequisites](#windows-prerequisites) for the drivers it reads through.
 - **Linux (x86-64, glibc 2.35 or newer):** download `RochMonitor-<version>-linux-x86_64.tar.gz` from
-  [Releases](https://github.com/1xroch/Roch-monitor/releases/latest), unpack it and run
+  [Releases](https://github.com/1xroch/Roch-Monitor/releases/latest), unpack it and run
   `./install.sh`. That puts `rochmonitor` in `~/.local/bin` and **Roch Monitor** in your launcher,
   as your user, without root. `SHA256SUMS.txt` on the release has the checksums.
 

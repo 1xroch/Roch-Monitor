@@ -38,19 +38,25 @@ const MSR_TEMPERATURE_TARGET: u32 = 0x1A2;
 const IA32_PERF_STATUS: u32 = 0x198;
 const MSR_PLATFORM_INFO: u32 = 0xCE;
 const IA32_APERF: u32 = 0xE8;
+const MSR_RAPL_POWER_UNIT: u32 = 0x606;
+const MSR_PKG_POWER_LIMIT: u32 = 0x610;
 const AMD_APERF_RO: u32 = 0xC000_00E8;
 const AMD_PWR_UNIT: u32 = 0xC001_0299;
 const AMD_CORE_ENERGY: u32 = 0xC001_029A;
 
 /// The status bits HWiNFO lists under the DTS: (bit, key, label). Each core's register, for the
 /// core flags, set on any core; the package register for the package flags.
-const CORE_FLAGS: [(u32, &str, &str); 3] = [
+const CORE_FLAGS: [(u32, &str, &str); 6] = [
     (0, "limit/core_thermal", "Core Thermal Throttling"),
+    (2, "limit/core_prochot", "Core PROCHOT"),
     (4, "limit/core_critical", "Core Critical Temperature"),
     (10, "limit/core_power", "Core Power Limit Exceeded"),
+    (12, "limit/core_current", "Core Current Limit (EDP)"),
+    (14, "limit/core_cross_domain", "Core Cross-Domain Limit"),
 ];
-const PACKAGE_FLAGS: [(u32, &str, &str); 3] = [
+const PACKAGE_FLAGS: [(u32, &str, &str); 4] = [
     (0, "limit/package_thermal", "Package/Ring Thermal Throttling"),
+    (2, "limit/package_prochot", "Package/Ring PROCHOT"),
     (4, "limit/package_critical", "Package/Ring Critical Temperature"),
     (10, "limit/package_power", "Package/Ring Power Limit Exceeded"),
 ];
@@ -79,6 +85,19 @@ pub fn decode_perf_status(raw: u64) -> (f64, Option<f64>) {
     let ratio = (raw >> 8 & 0xFF) as f64;
     let vid = (raw >> 32 & 0xFFFF) as f64 / 8192.0;
     (ratio, (0.2..=2.0).contains(&vid).then_some(vid))
+}
+
+/// Active `(PL1, PL2)` package power limits in watts from `MSR_PKG_POWER_LIMIT` (0x610) and
+/// `MSR_RAPL_POWER_UNIT` (0x606). Each limit is `None` when disabled or zero.
+pub fn decode_pkg_power_limits(limit_raw: u64, unit_raw: u64) -> (Option<f64>, Option<f64>) {
+    let pu = (unit_raw & 0xF) as u32;
+    let power_unit = 1.0 / (1u64 << pu) as f64;
+    let decode = |half: u64| -> Option<f64> {
+        let enabled = (half >> 15) & 1 == 1;
+        let raw = half & 0x7FFF;
+        (enabled && raw > 0).then_some(raw as f64 * power_unit)
+    };
+    (decode(limit_raw), decode(limit_raw >> 32))
 }
 
 /// MHz from the growth of a cycle counter over `seconds`.
@@ -182,6 +201,8 @@ pub struct CpuMsr {
     tjmax: f64,
     base_ratio: f64,
     nominal_bus: u32,
+    /// `MSR_RAPL_POWER_UNIT` (Intel), read once at detect for decoding PL1/PL2 power limits.
+    intel_rapl_unit: Option<u64>,
     /// Energy-status unit (AMD): the counters count 1/2^esu J.
     esu: u32,
     /// One label per core, from its first thread's.
@@ -242,15 +263,16 @@ impl CpuMsr {
             })
             .collect();
 
-        let (tjmax, base_ratio, esu) = {
+        let (tjmax, base_ratio, intel_rapl_unit, esu) = {
             let _pin = pin_to(threads[0].group, threads[0].number);
             match vendor {
                 Vendor::Intel => (
                     io.read_msr(MSR_TEMPERATURE_TARGET).and_then(decode_tjmax).unwrap_or(f64::NAN),
                     io.read_msr(MSR_PLATFORM_INFO).map_or(0.0, |v| (v >> 8 & 0xFF) as f64),
+                    io.read_msr(MSR_RAPL_POWER_UNIT).filter(|&v| v != 0),
                     0,
                 ),
-                _ => (f64::NAN, 0.0, io.read_msr(AMD_PWR_UNIT).map_or(16, |v| (v >> 8 & 0x1F) as u32)),
+                _ => (f64::NAN, 0.0, None, io.read_msr(AMD_PWR_UNIT).map_or(16, |v| (v >> 8 & 0x1F) as u32)),
             }
         };
         let status = match vendor {
@@ -277,6 +299,7 @@ impl CpuMsr {
             tjmax,
             base_ratio,
             nominal_bus: sys.cpu.bus_mhz,
+            intel_rapl_unit,
             esu,
             last_aperf: vec![None; n],
             last_energy: vec![None; core_count],
@@ -339,6 +362,10 @@ impl Source for CpuMsr {
         "Per-core MSRs"
     }
 
+    fn warmup_interval(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_millis(230))
+    }
+
     #[cfg(windows)]
     fn poll(&mut self, out: &mut Batch) {
         use crate::hw::pawnio::{pin_to, raise_priority};
@@ -354,6 +381,7 @@ impl Source for CpuMsr {
         // Bits set on any core, and whether any core answered at all.
         let (mut core_flags, mut core_read) = (0u64, false);
         let mut package: Option<u64> = None;
+        let mut pkg_power_limit: Option<u64> = None;
         // Only for the sweep: each pinned read then runs as soon as its core can take it.
         let raised = raise_priority();
         for (i, t) in self.threads.iter().enumerate() {
@@ -384,6 +412,9 @@ impl Source for CpuMsr {
                 }
                 if package.is_none() {
                     package = self.io.read_msr(IA32_PACKAGE_THERM_STATUS);
+                }
+                if pkg_power_limit.is_none() && self.intel_rapl_unit.is_some() {
+                    pkg_power_limit = self.io.read_msr(MSR_PKG_POWER_LIMIT);
                 }
             } else if let Some(raw) = self.io.read_msr(AMD_CORE_ENERGY) {
                 let e = raw as u32;
@@ -447,6 +478,23 @@ impl Source for CpuMsr {
                     package.map_or(f64::NAN, |raw| (raw >> bit & 1) as f64),
                 );
             }
+            if let (Some(limit_raw), Some(unit_raw)) = (pkg_power_limit, self.intel_rapl_unit) {
+                let (pl1, pl2) = decode_pkg_power_limits(limit_raw, unit_raw);
+                if let Some(w) = pl1 {
+                    out.put(
+                        &SensorInfo::new(CPU, "power/pl1", Group::Power, "CPU Power Limit 1 (PL1)", "W", 1)
+                            .source(self.label("MSR_PKG_POWER_LIMIT 0x610 bits 14:0")),
+                        w,
+                    );
+                }
+                if let Some(w) = pl2 {
+                    out.put(
+                        &SensorInfo::new(CPU, "power/pl2", Group::Power, "CPU Power Limit 2 (PL2)", "W", 1)
+                            .source(self.label("MSR_PKG_POWER_LIMIT 0x610 bits 46:32")),
+                        w,
+                    );
+                }
+            }
         } else {
             self.put_family(
                 out,
@@ -507,6 +555,19 @@ mod tests {
         assert_eq!(ratio, 57.0);
         assert!((vid.unwrap() - 1.300).abs() < 0.001);
         assert_eq!(decode_perf_status(57u64 << 8).1, None, "no VID reported");
+    }
+
+    #[test]
+    fn pkg_power_limits_decode_pl1_and_pl2() {
+        // Unlocked i9-14900KF capture: unit = 1/8 W (bits 3:0 = 3), both PL1 & PL2 = 0x7FFF (4095.875 W).
+        let (pl1, pl2) = decode_pkg_power_limits(0x0042_FFFF_0023_FFFF, 0x000A_0E03);
+        assert!((pl1.unwrap() - 4095.875).abs() < 1e-6);
+        assert!((pl2.unwrap() - 4095.875).abs() < 1e-6);
+        // Stock 125 W PL1 (1000 * 0.125 W) and 253 W PL2 (2024 * 0.125 W).
+        let raw = ((1u64 << 15) | 1000) | (((1u64 << 15) | 2024) << 32);
+        assert_eq!(decode_pkg_power_limits(raw, 3), (Some(125.0), Some(253.0)));
+        // Disabled limits return None.
+        assert_eq!(decode_pkg_power_limits(1000 | (2024u64 << 32), 3), (None, None));
     }
 
     #[test]

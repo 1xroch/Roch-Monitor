@@ -140,6 +140,10 @@ impl Source for CpuLoad {
         "CPU counters"
     }
 
+    fn warmup_interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(230))
+    }
+
     fn poll(&mut self, out: &mut Batch) {
         out.device(self.device.clone());
         if !self.query.collect() {

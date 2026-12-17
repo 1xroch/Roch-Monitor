@@ -104,6 +104,10 @@ impl Source for Network {
         "Network"
     }
 
+    fn warmup_interval(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_millis(230))
+    }
+
     fn poll(&mut self, out: &mut Batch) {
         let now = Instant::now();
         let list = interfaces();

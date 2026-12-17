@@ -168,7 +168,21 @@ pub fn settings_font(size: f32, bold: bool) -> FontId {
 }
 
 /// Load the chosen family and fall back to platform defaults, symbols, and egui's bundled fonts.
-pub fn install_fonts(ctx: &Context, family: &str) {
+/// Cached by family name so switching back never re-reads `.ttf` files from disk.
+/// Build and cache font definitions for `family`. Safe to run on a pre-boot thread so disk font
+/// reads overlap with Win32/OpenGL window creation.
+pub fn build_fonts(family: &str) -> FontDefinitions {
+    static CACHE: std::sync::Mutex<Option<(String, FontDefinitions)>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((cached_family, defs)) = guard.as_ref()
+        && cached_family.eq_ignore_ascii_case(family)
+    {
+        return defs.clone();
+    }
+
+    #[cfg(windows)]
+    let mut fonts = FontDefinitions::empty();
+    #[cfg(not(windows))]
     let mut fonts = FontDefinitions::default();
     let mut load = |key: &str, path: std::path::PathBuf| -> Option<String> {
         let bytes = std::fs::read(path).ok()?;
@@ -181,11 +195,10 @@ pub fn install_fonts(ctx: &Context, family: &str) {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| "C:\\Windows".into())
             .join("Fonts");
-        (
-            load("platform", dir.join("consola.ttf")),
-            load("platform-bold", dir.join("consolab.ttf")),
-            load("symbols", dir.join("seguisym.ttf")),
-        )
+        // Consolas itself carries every text symbol Roch Monitor draws (×, −, —, °, Ω, ▸, ▾, ●, ■,
+        // ·, …), while the Settings gear is vector-painted, so we avoid loading the 2.4 MiB
+        // `seguisym.ttf` font into RAM.
+        (load("platform", dir.join("consola.ttf")), load("platform-bold", dir.join("consolab.ttf")), None::<String>)
     };
     #[cfg(not(windows))]
     let (platform, platform_bold, symbols) = {
@@ -220,7 +233,14 @@ pub fn install_fonts(ctx: &Context, family: &str) {
     fonts.families.insert(FontFamily::Name("bold".into()), bold);
     fonts.families.insert(FontFamily::Name("settings".into()), chain(vec![platform.clone()]));
     fonts.families.insert(FontFamily::Name("settings-bold".into()), chain(vec![platform_bold, platform]));
-    ctx.set_fonts(fonts);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((family.to_owned(), fonts.clone()));
+    }
+    fonts
+}
+
+pub fn install_fonts(ctx: &Context, family: &str) {
+    ctx.set_fonts(build_fonts(family));
 }
 
 /// Store the palette and the look, and rebuild egui's visuals from them.

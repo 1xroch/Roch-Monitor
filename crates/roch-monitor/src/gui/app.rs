@@ -87,6 +87,15 @@ impl RowCacheKey {
     }
 }
 
+struct GraphCache {
+    rev: u64,
+    graph_seconds: u32,
+    graphs: Vec<String>,
+    dark: bool,
+    series: Vec<Series>,
+    now: f32,
+}
+
 pub struct MonitorApp {
     sys: SystemInfo,
     engine: Engine,
@@ -121,6 +130,7 @@ pub struct MonitorApp {
     /// The tray icon is made after the first frame (a few ms of shell calls the window need not
     /// wait for), or at once when starting in the tray.
     tray_due: bool,
+    first_frame_drawn: bool,
     hidden: bool,
     start_hidden: bool,
     /// Set by the tray's Exit, so a close-to-tray setting does not swallow it.
@@ -129,14 +139,76 @@ pub struct MonitorApp {
     cached_rows: Vec<Row>,
     cached_rows_key: Option<RowCacheKey>,
     cached_summary: Option<(u64, String)>,
+    cached_clear_color: [f32; 4],
+    cached_graphs: Option<GraphCache>,
+    startup_trimmed: bool,
+    started_at: Instant,
+    driver_probe: Option<DriverProbe>,
+}
+
+type DriverProbe = std::thread::JoinHandle<(Result<(), String>, Option<String>)>;
+
+/// Work launched BEFORE `eframe::run_native` creates the Win32/OpenGL window so all 12 sensor
+/// threads, font disk reads and driver availability probes overlap with GL context creation.
+pub(crate) struct PreBoot {
+    engine: Engine,
+    fonts_thread: Option<std::thread::JoinHandle<()>>,
+    driver_probe: Option<DriverProbe>,
+}
+
+impl PreBoot {
+    pub(crate) fn start(sys: &SystemInfo, settings: &Settings, options: Options) -> Self {
+        let font_family = settings.appearance.font_family.clone();
+        let fonts_thread = std::thread::Builder::new()
+            .name("RochMonitor fonts".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let _ = theme::build_fonts(&font_family);
+            })
+            .ok();
+
+        let engine_options = Options { pmic_adc: settings.pmic_adc, ..options };
+        let engine = Engine::start(factories(sys, engine_options), settings.interval_ms, HISTORY);
+
+        let sys_probe = sys.clone();
+        let driver_probe = std::thread::Builder::new()
+            .name("RochMonitor driver".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let pawnio = pawnio_state(&options);
+                let note = driver_note(&sys_probe, &options, &pawnio);
+                (pawnio, note)
+            })
+            .ok();
+
+        Self { engine, fonts_thread, driver_probe }
+    }
+
+    pub(crate) fn wait_fonts(&mut self) {
+        if let Some(h) = self.fonts_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn attach_repaint(engine: &Engine, ctx: &Context) {
+    let ctx = ctx.clone();
+    let attached = Instant::now();
+    // During initial startup (first 400 ms), repaint immediately so sensor batches paint as soon
+    // as they arrive; afterwards coalesce bursts within 30 ms into a single frame.
+    engine.on_update(move || {
+        if attached.elapsed() < Duration::from_millis(400) {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    });
 }
 
 fn start_engine(ctx: &Context, sys: &SystemInfo, options: Options, settings: &Settings) -> Engine {
     let options = Options { pmic_adc: settings.pmic_adc, ..options };
     let engine = Engine::start(factories(sys, options), settings.interval_ms, HISTORY);
-    let ctx = ctx.clone();
-    // Ten sources finishing within a few milliseconds of each other become one frame, not ten.
-    engine.on_update(move || ctx.request_repaint_after(Duration::from_millis(30)));
+    attach_repaint(&engine, ctx);
     engine
 }
 
@@ -182,11 +254,29 @@ fn pawnio_state(_options: &Options) -> Result<(), String> {
 }
 
 impl MonitorApp {
-    pub fn new(ctx: &Context, sys: SystemInfo, settings: Settings, options: Options) -> MonitorApp {
-        let pawnio = pawnio_state(&options);
-        let hardware_note = driver_note(&sys, &options, &pawnio);
-        let engine = start_engine(ctx, &sys, options, &settings);
-        Self::with_engine_inner(sys, settings, options, engine, hardware_note, true, pawnio)
+    pub(crate) fn from_preboot(
+        ctx: &Context,
+        sys: SystemInfo,
+        settings: Settings,
+        options: Options,
+        preboot: PreBoot,
+        initial_dark: bool,
+        initial_sys_dark: bool,
+    ) -> MonitorApp {
+        attach_repaint(&preboot.engine, ctx);
+        let mut app = Self::with_engine_inner(
+            sys,
+            settings,
+            options,
+            preboot.engine,
+            None,
+            true,
+            Ok(()),
+            Some((initial_dark, initial_sys_dark)),
+            preboot.driver_probe,
+        );
+        app.poll_driver_probe();
+        app
     }
 
     #[cfg(test)]
@@ -199,9 +289,10 @@ impl MonitorApp {
         persist: bool,
     ) -> MonitorApp {
         let pawnio = pawnio_state(&options);
-        Self::with_engine_inner(sys, settings, options, engine, hardware_note, persist, pawnio)
+        Self::with_engine_inner(sys, settings, options, engine, hardware_note, persist, pawnio, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_engine_inner(
         sys: SystemInfo,
         settings: Settings,
@@ -210,9 +301,23 @@ impl MonitorApp {
         hardware_note: Option<String>,
         persist: bool,
         pawnio: Result<(), String>,
+        preapplied_theme: Option<(bool, bool)>,
+        driver_probe: Option<DriverProbe>,
     ) -> MonitorApp {
         #[cfg(not(windows))]
         let _ = pawnio;
+        let (applied, applied_font, applied_level, system_dark, clear_dark) = match preapplied_theme {
+            Some((dark, sys_dark)) => (
+                Some((settings.appearance.clone(), dark)),
+                Some(settings.appearance.font_family.clone()),
+                Some(settings.appearance.always_on_top),
+                (sys_dark, Some(Instant::now())),
+                dark,
+            ),
+            None => (None, None, None, (true, None), true),
+        };
+        let cached_clear_color =
+            Palette::from_appearance(&settings.appearance, clear_dark).bg.to_normalized_gamma_f32();
         MonitorApp {
             sys,
             engine,
@@ -233,16 +338,17 @@ impl MonitorApp {
             search_id: egui::Id::unique("roch_monitor_search"),
             persist,
             settings_window: SettingsWindow::default(),
-            applied: None,
-            applied_font: None,
-            applied_level: None,
+            applied,
+            applied_font,
+            applied_level,
             applied_opacity: None,
             title_bars: None,
-            system_dark: (true, None),
+            system_dark,
             unsaved_since: None,
             icon: None,
             tray: None,
             tray_due: persist,
+            first_frame_drawn: false,
             hidden: false,
             start_hidden: false,
             really_close: false,
@@ -250,6 +356,25 @@ impl MonitorApp {
             cached_rows: Vec::new(),
             cached_rows_key: None,
             cached_summary: None,
+            cached_clear_color,
+            cached_graphs: None,
+            startup_trimmed: false,
+            started_at: Instant::now(),
+            driver_probe,
+        }
+    }
+
+    fn poll_driver_probe(&mut self) {
+        if self.driver_probe.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(Ok((pawnio, note))) = self.driver_probe.take().map(|h| h.join())
+        {
+            #[cfg(windows)]
+            {
+                self.pawnio = pawnio;
+            }
+            #[cfg(not(windows))]
+            let _ = pawnio;
+            self.hardware_note = note;
         }
     }
 
@@ -272,7 +397,7 @@ impl MonitorApp {
     /// Everything the tray needs each frame: make it, act on its menu, hide on minimise or close,
     /// and give it the latest readings.
     fn tray_tick(&mut self, ctx: &Context) {
-        if self.tray_due {
+        if self.tray_due && (self.first_frame_drawn || self.start_hidden) {
             self.tray_due = false;
             self.tray = Tray::new(ctx);
             if self.tray.is_none() && self.start_hidden {
@@ -315,6 +440,7 @@ impl MonitorApp {
         self.hidden = true;
         self.settings_window.open = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        super::native::trim_working_set();
     }
 
     fn show_from_tray(&mut self, ctx: &Context) {
@@ -432,6 +558,7 @@ impl MonitorApp {
         }
         if self.applied.as_ref().is_none_or(|(prev, prev_dark)| prev != a || *prev_dark != dark) {
             theme::apply(ctx, a, dark);
+            self.cached_clear_color = Palette::from_appearance(a, dark).bg.to_normalized_gamma_f32();
             self.applied = Some((a.clone(), dark));
         }
         if (ctx.zoom_factor() - a.ui_scale).abs() > f32::EPSILON {
@@ -491,6 +618,7 @@ impl MonitorApp {
         self.cached_rows.clear();
         self.cached_rows_key = None;
         self.cached_summary = None;
+        self.cached_graphs = None;
     }
 
     fn reset_stats(&mut self) {
@@ -499,15 +627,39 @@ impl MonitorApp {
 
     // -- header -------------------------------------------------------------------------------
 
+    fn machine_summary(&mut self) -> &str {
+        let rev = self.engine.lock().layout_revision;
+        let needs_rebuild = self.cached_summary.as_ref().is_none_or(|(r, _)| *r != rev);
+        if needs_rebuild {
+            let mut parts = vec![self.sys.cpu_name(), self.sys.board_name()];
+            let mem = self.sys.memory_summary();
+            if !mem.is_empty() {
+                parts.push(mem);
+            }
+            {
+                let st = self.engine.lock();
+                // Two of the same card read "2× AMD Radeon RX 7900 XT", so the line fits on one row.
+                let mut gpus: Vec<(&str, usize)> = Vec::new();
+                for d in st.ordered_devices().into_iter().filter(|d| d.kind == DeviceKind::Gpu) {
+                    match gpus.iter_mut().find(|(name, _)| *name == d.name) {
+                        Some((_, n)) => *n += 1,
+                        None => gpus.push((&d.name, 1)),
+                    }
+                }
+                for (name, n) in gpus {
+                    parts.push(if n > 1 { format!("{n}× {name}") } else { name.to_owned() });
+                }
+            }
+            self.cached_summary = Some((rev, parts.join("  ·  ")));
+        }
+        self.cached_summary.as_ref().map_or("", |(_, s)| s.as_str())
+    }
+
     fn header(&mut self, ui: &mut Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        let show_summary = theme::look().show_summary;
+        let summary = if show_summary { Some(self.machine_summary().to_owned()) } else { None };
         ui.horizontal(|ui| {
-            super::native::drag_title(ui, RichText::new("ROCH MONITOR").font(theme::bold(16.0)).color(p.text));
-            ui.label(
-                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .font(theme::regular(body() - 1.0))
-                    .color(p.muted),
-            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if cfg!(target_os = "linux") {
                     if ui.button("×").on_hover_text("Close Roch Monitor").clicked() {
@@ -526,9 +678,7 @@ impl MonitorApp {
                 ui.painter().galley(r.min + vec2(10.0, 5.0), galley, color);
                 ui.add_space(8.0);
                 // Light, Dark and Follow Windows are on Settings → Appearance.
-                let settings_label = if cfg!(windows) { "⚙ Settings" } else { "Settings" };
-                let settings_button = egui::Button::new(RichText::new(settings_label).font(theme::bold(body())));
-                let response = ui.add(settings_button).on_hover_text(
+                let response = settings_gear_button(ui, p).on_hover_text(
                     "Colours, font, text size, layout and window: everything about how Roch Monitor looks",
                 );
                 #[cfg(test)]
@@ -536,37 +686,26 @@ impl MonitorApp {
                 if response.clicked() {
                     self.settings_window.open(&ctx);
                 }
-            });
-        });
-        if theme::look().show_summary {
-            let rev = self.engine.lock().layout_revision;
-            let needs_rebuild = self.cached_summary.as_ref().is_none_or(|(r, _)| *r != rev);
-            if needs_rebuild {
-                let mut parts = vec![self.sys.cpu_name(), self.sys.board_name()];
-                let mem = self.sys.memory_summary();
-                if !mem.is_empty() {
-                    parts.push(mem);
-                }
-                {
-                    let st = self.engine.lock();
-                    // Two of the same card read "2× AMD Radeon RX 7900 XT", so the line fits on one row.
-                    let mut gpus: Vec<(&str, usize)> = Vec::new();
-                    for d in st.ordered_devices().into_iter().filter(|d| d.kind == DeviceKind::Gpu) {
-                        match gpus.iter_mut().find(|(name, _)| *name == d.name) {
-                            Some((_, n)) => *n += 1,
-                            None => gpus.push((&d.name, 1)),
+                ui.add_space(10.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some(summary) = &summary {
+                        super::native::drag_title(
+                            ui,
+                            RichText::new(summary).font(theme::regular(body())).color(p.muted),
+                        )
+                        .on_hover_text(summary);
+                    } else if cfg!(target_os = "linux") {
+                        let (_, drag) = ui.allocate_space(vec2(ui.available_width().max(0.0), 20.0));
+                        if ui
+                            .interact(drag, ui.scope_id().with("header-drag"), Sense::drag())
+                            .drag_started_by(egui::PointerButton::Primary)
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
                     }
-                    for (name, n) in gpus {
-                        parts.push(if n > 1 { format!("{n}× {name}") } else { name.to_owned() });
-                    }
-                }
-                self.cached_summary = Some((rev, parts.join("  ·  ")));
-            }
-            if let Some((_, summary)) = &self.cached_summary {
-                ui.label(RichText::new(summary).font(theme::regular(body())).color(p.muted));
-            }
-        }
+                });
+            });
+        });
         ui.add_space(6.0);
 
         // Wraps onto a second line in a narrow window rather than running under its own buttons.
@@ -902,7 +1041,18 @@ impl MonitorApp {
             });
         });
         ui.add_space(4.0);
-        let (series, now) = {
+        let (val_rev, layout_rev) = {
+            let st = self.engine.lock();
+            (st.value_revision, st.layout_revision)
+        };
+        let rev = val_rev ^ layout_rev.rotate_left(32);
+        let cache_hit = self.cached_graphs.as_ref().is_some_and(|c| {
+            c.rev == rev
+                && c.graph_seconds == self.settings.graph_seconds
+                && c.dark == p.dark
+                && c.graphs == self.settings.graphs
+        });
+        if !cache_hit {
             let st = self.engine.lock();
             let now = self.engine.shared().epoch().elapsed().as_secs_f32();
             let t0 = now - self.settings.graph_seconds as f32;
@@ -928,9 +1078,17 @@ impl MonitorApp {
                     })
                 })
                 .collect();
-            (series, now)
-        };
-        let removed = graph::draw(ui, &series, now, self.settings.graph_seconds as f32, p);
+            self.cached_graphs = Some(GraphCache {
+                rev,
+                graph_seconds: self.settings.graph_seconds,
+                graphs: self.settings.graphs.clone(),
+                dark: p.dark,
+                series,
+                now,
+            });
+        }
+        let cache = self.cached_graphs.as_ref().unwrap();
+        let removed = graph::draw(ui, &cache.series, cache.now, self.settings.graph_seconds as f32, p);
         if !removed.is_empty() {
             self.settings.graphs.retain(|k| !removed.contains(k));
             self.save_settings();
@@ -1464,6 +1622,32 @@ fn draw_row(
     }
 }
 
+/// Settings button with a vector-drawn gear so Windows never has to load the 2.4 MiB `seguisym.ttf`.
+fn settings_gear_button(ui: &mut Ui, p: &Palette) -> egui::Response {
+    let font = theme::bold(body());
+    let galley = ui.painter().layout_no_wrap("Settings".into(), font, p.text);
+    let pad = ui.spacing().button_padding;
+    let gear_w = 13.0;
+    let gap = 5.0;
+    let width = pad.x * 2.0 + gear_w + gap + galley.size().x;
+    let height = (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let visuals = ui.style().interact(&resp);
+    let painter = ui.painter();
+    painter.rect(rect, visuals.corner_radius, visuals.bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+    let color = visuals.fg_stroke.color;
+    let center = pos2(rect.left() + pad.x + gear_w * 0.5, rect.center().y);
+    painter.circle_stroke(center, 2.7, Stroke::new(1.3, color));
+    for tooth in 0..8 {
+        let angle = tooth as f32 * std::f32::consts::TAU / 8.0;
+        let dir = vec2(angle.cos(), angle.sin());
+        painter.line_segment([center + dir * 3.3, center + dir * 5.2], Stroke::new(1.6, color));
+    }
+    let text_pos = pos2(rect.left() + pad.x + gear_w + gap, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, color);
+    resp
+}
+
 /// Roch GPU's monitor scrollbar: a slim grip, muted, no track.
 fn style_scrollbar(ui: &mut Ui, p: &Palette) {
     let s = &mut ui.spacing_mut().scroll;
@@ -1480,13 +1664,22 @@ fn style_scrollbar(ui: &mut Ui, p: &Palette) {
 
 impl eframe::App for MonitorApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll_driver_probe();
         self.keyboard(ctx);
         self.apply_appearance(ctx);
         self.tray_tick(ctx);
         self.save_if_settled();
-        if self.settings.appearance.theme == appearance::ThemeMode::System {
-            // Follow Windows has to look again now and then, frame or no frame.
+        if !self.hidden && self.settings.appearance.theme == appearance::ThemeMode::System {
+            // Follow Windows has to look again now and then while the window is visible.
             ctx.request_repaint_after(SYSTEM_THEME_CHECK);
+        }
+        if self.persist
+            && !self.startup_trimmed
+            && self.engine.lock().layout_revision > 0
+            && self.started_at.elapsed() >= Duration::from_secs(3)
+        {
+            self.startup_trimmed = true;
+            super::native::trim_working_set();
         }
         if !self.hidden
             && ctx.input(|i| i.viewport().minimized != Some(true))
@@ -1507,11 +1700,16 @@ impl eframe::App for MonitorApp {
         if !self.hidden {
             self.draw(ui);
         }
+        if !self.first_frame_drawn {
+            self.first_frame_drawn = true;
+            if self.tray_due {
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let dark = self.applied.as_ref().is_none_or(|(_, dark)| *dark);
-        Palette::from_appearance(&self.settings.appearance, dark).bg.to_normalized_gamma_f32()
+        self.cached_clear_color
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
