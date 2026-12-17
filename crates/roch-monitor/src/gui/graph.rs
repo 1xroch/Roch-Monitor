@@ -38,6 +38,29 @@ pub fn y_range(values: impl Iterator<Item = f32>) -> Option<(f32, f32)> {
     Some((lo - pad, hi + pad))
 }
 
+/// Nearest reading to `target` within the visible window `[t0, ..]`, in O(log N) over sorted times.
+fn nearest_in_window(points: &[(f32, f32)], t0: f32, target: f32) -> Option<f32> {
+    let start = points.partition_point(|&(pt, _)| pt < t0);
+    let slice = &points[start..];
+    if slice.is_empty() {
+        return None;
+    }
+    let idx = slice.partition_point(|&(pt, _)| pt < target);
+    let best = match (idx.checked_sub(1).map(|i| slice[i]), slice.get(idx).copied()) {
+        (Some(a), Some(b)) => {
+            if (a.0 - target).abs() <= (b.0 - target).abs() {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some(best.1)
+}
+
 /// Draw every chart into the space given. Returns the keys whose remove button was clicked.
 pub fn draw(ui: &mut Ui, series: &[Series], now: f32, window: f32, p: &Palette) -> Vec<String> {
     // Time is divided by the window below; a zero one would put every point at infinity.
@@ -118,7 +141,10 @@ fn chart(ui: &mut Ui, rect: Rect, members: &[&Series], now: f32, window: f32, p:
         return removed;
     }
     let t0 = now - window;
-    let visible = members.iter().flat_map(|s| s.points.iter().filter(|(t, _)| *t >= t0).map(|(_, v)| *v));
+    let visible = members.iter().flat_map(|s| {
+        let start = s.points.partition_point(|&(t, _)| t < t0);
+        s.points[start..].iter().map(|(_, v)| *v)
+    });
     let Some((lo, hi)) = y_range(visible) else {
         painter.text(plot.center(), Align2::CENTER_CENTER, "No readings yet", theme::regular(theme::body()), p.muted);
         return removed;
@@ -171,7 +197,8 @@ fn chart(ui: &mut Ui, rect: Rect, members: &[&Series], now: f32, window: f32, p:
                 run.clear();
             }
         };
-        for &(t, v) in s.points.iter().filter(|(t, _)| *t >= t0) {
+        let start = s.points.partition_point(|&(t, _)| t < t0);
+        for &(t, v) in &s.points[start..] {
             if v.is_finite() {
                 run.push(to_screen(t, v));
             } else {
@@ -187,7 +214,7 @@ fn chart(ui: &mut Ui, rect: Rect, members: &[&Series], now: f32, window: f32, p:
         let t = t0 + (at.x - plot.left()) / plot.width() * window;
         let mut lines = vec![ago(now - t)];
         for s in members {
-            if let Some(&(_, v)) = s.points.iter().min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())) {
+            if let Some(v) = nearest_in_window(&s.points, t0, t) {
                 lines.push(format!("{}: {}", s.label, format_value(v as f64, &s.unit, s.decimals)));
             }
         }
@@ -226,5 +253,13 @@ mod tests {
         assert!(y_range([f32::NAN].into_iter()).is_none());
         let (lo, hi) = y_range([10.0f32, 20.0].into_iter()).unwrap();
         assert!(lo < 10.0 && hi > 20.0 && hi - lo < 12.0);
+    }
+
+    #[test]
+    fn hover_ignores_points_outside_the_visible_window() {
+        let pts = [(10.0, 99.0), (50.0, 40.0), (60.0, 50.0)];
+        assert_eq!(nearest_in_window(&pts, 40.0, 42.0), Some(40.0));
+        assert_eq!(nearest_in_window(&pts, 40.0, 56.0), Some(50.0));
+        assert_eq!(nearest_in_window(&pts, 70.0, 75.0), None);
     }
 }

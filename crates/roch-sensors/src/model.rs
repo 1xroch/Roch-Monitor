@@ -286,6 +286,20 @@ impl History {
         self.points.iter()
     }
 
+    /// Copy only points at or after `t0`, using binary search over the ring buffer's two slices
+    /// so graphs showing 1-5 minutes do not copy an hour's worth of points on every frame.
+    pub fn points_since(&self, t0: f32) -> Vec<(f32, f32)> {
+        let (a, b) = self.points.as_slices();
+        let a_start = a.partition_point(|&(t, _)| t < t0);
+        let a_tail = &a[a_start..];
+        let b_start = if a_tail.is_empty() { b.partition_point(|&(t, _)| t < t0) } else { 0 };
+        let b_tail = &b[b_start..];
+        let mut out = Vec::with_capacity(a_tail.len() + b_tail.len());
+        out.extend_from_slice(a_tail);
+        out.extend_from_slice(b_tail);
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.points.len()
     }
@@ -369,6 +383,19 @@ mod tests {
         }
         let values: Vec<f32> = h.points().map(|p| p.1).collect();
         assert_eq!(values, vec![2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn points_since_handles_wrapped_ring_buffer() {
+        let mut h = History::new(5);
+        for i in 0..8 {
+            h.push(i as f32 * 10.0, i as f64);
+        }
+        // Buffer holds t = 30, 40, 50, 60, 70 across wrapped slices.
+        assert_eq!(h.points_since(0.0).len(), 5);
+        assert_eq!(h.points_since(45.0), vec![(50.0, 5.0), (60.0, 6.0), (70.0, 7.0)]);
+        assert_eq!(h.points_since(50.0), vec![(50.0, 5.0), (60.0, 6.0), (70.0, 7.0)]);
+        assert!(h.points_since(80.0).is_empty());
     }
 
     #[test]

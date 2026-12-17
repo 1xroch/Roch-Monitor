@@ -87,9 +87,14 @@ pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
     // Decided before anything starts, so the counter clocks know whether to stand aside.
     let driver = options.driver;
     let msr = options.hardware && driver.pawnio() && msr::available(&sys);
+    let smu_clocks = amd_smu::CoreClocksSignal::new();
+    if !options.hardware {
+        smu_clocks.pending().settle(false);
+    }
     {
         let s = sys.clone();
-        add("CPU counters", Box::new(move |b: &mut Batch| boxed(cpu_load::CpuLoad::detect(&s, b, msr))));
+        let signal = smu_clocks.clone();
+        add("CPU counters", Box::new(move |b: &mut Batch| boxed(cpu_load::CpuLoad::detect(&s, b, msr, signal))));
     }
     if options.hardware {
         let s = sys.clone();
@@ -107,11 +112,11 @@ pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
         let s = sys.clone();
         add("MCHBAR", Box::new(move |b: &mut Batch| boxed(intel_mchbar::IntelMchbar::detect(&s, b, driver))));
         let s = sys.clone();
+        let pending = smu_clocks.pending();
         add(
             "SMU PM table",
             Box::new(move |b: &mut Batch| {
                 // Answers "no core clocks" by itself if detect panics.
-                let pending = amd_smu::CoreClocksPending::new();
                 let smu = amd_smu::AmdSmu::detect(&s, b, driver);
                 pending.settle(smu.as_ref().is_some_and(amd_smu::AmdSmu::has_core_clocks));
                 boxed(smu)

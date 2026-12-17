@@ -18,8 +18,9 @@ pub mod ports;
 pub mod smbios;
 pub mod topology;
 
-/// Which kernel driver the board, DIMM, memory-controller and EC transports go through. The
-/// per-core MSRs are PawnIO's alone, and the AMD SMU's PM table inpoutx64's alone.
+/// Which kernel driver the board, DIMM, memory-controller, EC and AMD SMU transports go through.
+/// Per-core MSRs use PawnIO alone; the AMD SMU PM table prefers PawnIO's RyzenSMU module where
+/// installed and falls back to inpoutx64 otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Driver {
     /// PawnIO wherever it is installed and its module takes this machine; inpoutx64 for a

@@ -81,11 +81,16 @@ impl Gpus {
                         if !d.bus_id.is_empty() {
                             detail.push(d.bus_id.clone());
                         }
+                        let detail_text = if detail.is_empty() {
+                            backend.backend_name().to_owned()
+                        } else {
+                            format!("{} · {}", backend.backend_name(), detail.join(" · "))
+                        };
                         cards.push(Card {
                             backend: slot,
                             index: d.index,
                             device: DeviceInfo::new(format!("gpu{number}"), DeviceKind::Gpu, d.name.clone())
-                                .detail(format!("{} · {}", backend.backend_name(), detail.join(" · ")))
+                                .detail(detail_text)
                                 .order(number as u32),
                             caps,
                             nvidia: vendor == "NVIDIA",
@@ -139,7 +144,7 @@ fn put_card(out: &mut Batch, card: &mut Card, t: &GpuTelemetry, extra: &std::col
 
     out.put(
         &s("temp", Group::Temperatures, "GPU Temperature", "°C", 1),
-        if t.temperature_c > 0.0 { t.temperature_c } else { f64::NAN },
+        if t.temperature_c.is_finite() && t.temperature_c > 0.0 { t.temperature_c } else { f64::NAN },
     );
     // NaN is "not exposed"; the model's default of 0.0 is "never set". Neither is a reading.
     if t.hot_spot_c.is_finite() && t.hot_spot_c > 0.0 {

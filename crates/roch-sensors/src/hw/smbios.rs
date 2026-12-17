@@ -206,17 +206,46 @@ pub fn parse(raw: &[u8]) -> Smbios {
                     s => s as u64,
                 };
                 if size_mb > 0 {
+                    // SMBIOS Type 17: 0xFFFF in Speed (0x15) or Configured Memory Speed (0x20)
+                    // means unknown or >= 65535 MT/s (use the 32-bit Extended Speed fields at
+                    // 0x54 / 0x58 in SMBIOS 3.3+); 0xFFFF in voltage (0x26) means unknown.
+                    let speed_raw = word(0x15);
+                    let speed_mts = match speed_raw {
+                        0xFFFF if len >= 0x58 => {
+                            let ext = dword(0x54) & 0x7FFF_FFFF;
+                            if ext == 0x7FFF_FFFF { 0 } else { ext }
+                        }
+                        0xFFFF => 0,
+                        v => v as u32,
+                    };
+                    let configured_raw = if len > 0x21 { word(0x20) } else { 0 };
+                    let configured_speed_mts = match configured_raw {
+                        0xFFFF if len >= 0x5C => {
+                            let ext = dword(0x58) & 0x7FFF_FFFF;
+                            if ext == 0x7FFF_FFFF { 0 } else { ext }
+                        }
+                        0xFFFF => 0,
+                        v => v as u32,
+                    };
+                    let configured_mv = if len > 0x27 {
+                        match word(0x26) {
+                            0xFFFF => 0,
+                            v => v as u32,
+                        }
+                    } else {
+                        0
+                    };
                     s.memory.push(MemoryDevice {
                         locator: text(0x10),
                         bank: text(0x11),
                         size_mb,
                         memory_type: byte(0x12),
-                        speed_mts: word(0x15) as u32,
+                        speed_mts,
                         manufacturer: text(0x17),
                         serial: text(0x18),
                         part_number: text(0x1A),
-                        configured_speed_mts: if len > 0x21 { word(0x20) as u32 } else { 0 },
-                        configured_mv: if len > 0x27 { word(0x26) as u32 } else { 0 },
+                        configured_speed_mts,
+                        configured_mv,
                     });
                 }
             }
@@ -301,5 +330,45 @@ mod tests {
         assert_eq!(short_maker("ASUSTeK COMPUTER INC."), "ASUS");
         assert_eq!(short_maker("Gigabyte Technology Co., Ltd."), "Gigabyte");
         assert!(is_placeholder("To be filled by O.E.M."));
+    }
+
+    #[test]
+    fn type17_unknown_sentinels_and_extended_speeds_are_handled() {
+        // 0x5C-byte Type 17 record with 0xFFFF in 16-bit speed and configured voltage fields,
+        // and Extended Speed / Extended Configured Speed populated at 0x54 / 0x58.
+        let mut t17 = vec![0u8; 0x5C - 4];
+        t17[0x0C - 4..0x0E - 4].copy_from_slice(&16384u16.to_le_bytes()); // 16 GB
+        t17[0x10 - 4] = 1; // locator
+        t17[0x12 - 4] = 0x22; // DDR5
+        t17[0x15 - 4..0x17 - 4].copy_from_slice(&0xFFFFu16.to_le_bytes()); // speed -> use extended
+        t17[0x20 - 4..0x22 - 4].copy_from_slice(&0xFFFFu16.to_le_bytes()); // configured speed -> use extended
+        t17[0x26 - 4..0x28 - 4].copy_from_slice(&0xFFFFu16.to_le_bytes()); // configured voltage unknown
+        t17[0x54 - 4..0x58 - 4].copy_from_slice(&68000u32.to_le_bytes()); // Extended Speed
+        t17[0x58 - 4..0x5C - 4].copy_from_slice(&72000u32.to_le_bytes()); // Extended Configured Speed
+
+        // Second short Type 17 with 0xFFFF speeds and no extended fields: must become 0, not 65535.
+        let mut t17_short = vec![0u8; 0x28 - 4];
+        t17_short[0x0C - 4..0x0E - 4].copy_from_slice(&8192u16.to_le_bytes());
+        t17_short[0x10 - 4] = 1;
+        t17_short[0x12 - 4] = 0x22;
+        t17_short[0x15 - 4..0x17 - 4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        t17_short[0x20 - 4..0x22 - 4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        t17_short[0x26 - 4..0x28 - 4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+
+        let mut table = Vec::new();
+        table.extend(structure(17, &t17, &["DIMM_A1"]));
+        table.extend(structure(17, &t17_short, &["DIMM_B1"]));
+        table.extend(structure(127, &[], &[]));
+
+        let mut raw = vec![0, 3, 6, 0];
+        raw.extend_from_slice(&(table.len() as u32).to_le_bytes());
+        raw.extend(table);
+        let s = parse(&raw);
+        assert_eq!(s.memory.len(), 2);
+        assert_eq!(
+            (s.memory[0].speed_mts, s.memory[0].configured_speed_mts, s.memory[0].configured_mv),
+            (68000, 72000, 0)
+        );
+        assert_eq!((s.memory[1].speed_mts, s.memory[1].configured_speed_mts, s.memory[1].configured_mv), (0, 0, 0));
     }
 }

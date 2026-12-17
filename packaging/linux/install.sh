@@ -12,9 +12,10 @@ if [ -f "$here/RochMonitor.png" ]; then icon="$here/RochMonitor.png"; else icon=
 bin=${1:-"$default_bin"}
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 install -Dm755 "$bin" "$HOME/.local/bin/rochmonitor"
-sed "s|^Exec=.*|Exec=\"$HOME/.local/bin/rochmonitor\"|" "$here/RochMonitor.desktop" > "$here/.RochMonitor.desktop.tmp"
-install -Dm644 "$here/.RochMonitor.desktop.tmp" "$data/applications/RochMonitor.desktop"
-rm -f "$here/.RochMonitor.desktop.tmp"
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+sed "s|^Exec=.*|Exec=\"$HOME/.local/bin/rochmonitor\"|" "$here/RochMonitor.desktop" > "$tmp"
+install -Dm644 "$tmp" "$data/applications/RochMonitor.desktop"
 install -Dm644 "$icon" "$data/icons/hicolor/256x256/apps/RochMonitor.png"
 command -v update-desktop-database >/dev/null && update-desktop-database "$data/applications" || true
 echo "Installed: $HOME/.local/bin/rochmonitor (launcher: Roch Monitor)"

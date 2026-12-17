@@ -77,6 +77,17 @@ fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
+/// `--log`'s output path: `Err` when `--log` is given with no path or followed by another flag.
+fn log_path(args: &[String]) -> Result<Option<&str>, &'static str> {
+    let Some(i) = args.iter().position(|a| a == "--log") else {
+        return Ok(None);
+    };
+    match args.get(i + 1).map(String::as_str) {
+        Some(path) if !path.is_empty() && !path.starts_with('-') => Ok(Some(path)),
+        _ => Err("--log requires a file path (for example: --log sensors.csv)"),
+    }
+}
+
 /// `--driver`'s value: `Err` names a value that is not one.
 pub fn driver(args: &[String]) -> Result<Driver, String> {
     match value(args, "--driver") {
@@ -107,7 +118,13 @@ pub fn run(args: &[String]) -> i32 {
         let _ = writeln!(out, "Roch Monitor {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let logging = value(args, "--log");
+    let logging = match log_path(args) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "{e}");
+            return 2;
+        }
+    };
     let seconds: u64 =
         value(args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(if logging.is_some() { 60 } else { 3 });
     let interval: u64 = value(args, "--interval").and_then(|s| s.parse().ok()).unwrap_or(1000);
@@ -194,6 +211,16 @@ mod tests {
         assert_eq!(options(&v(&["--dump", "--driver", "pawnio"])).driver, Driver::PawnIo);
         assert_eq!(options(&v(&["--driver", "inpoutx64"])).driver, Driver::InpOut);
         assert!(driver(&v(&["--driver", "winring0"])).unwrap_err().contains("winring0"));
+    }
+
+    #[test]
+    fn log_flag_requires_a_path() {
+        assert_eq!(log_path(&v(&["--dump"])), Ok(None));
+        assert_eq!(log_path(&v(&["--log", "out.csv"])), Ok(Some("out.csv")));
+        assert!(log_path(&v(&["--log"])).is_err());
+        assert!(log_path(&v(&["--log", "--seconds", "10"])).is_err());
+        assert_eq!(run(&v(&["--log"])), 2);
+        assert_eq!(run(&v(&["--log", "--seconds", "10"])), 2);
     }
 
     #[test]

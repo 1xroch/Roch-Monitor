@@ -809,7 +809,8 @@ impl SuperIo {
         let _bus = mutex::isa().lock(mutex::WAIT_MS)?;
         let raws = match &self.transport {
             Transport::Nuvoton(chip, io) => {
-                let read_byte = |address: u16| -> Option<u8> {
+                let mut last_bank: Option<u8> = None;
+                let mut read_byte = |address: u16| -> Option<u8> {
                     match chip.family {
                         Family::Nct668x => {
                             // The 0xFF preamble on the page register is required; without it
@@ -820,8 +821,12 @@ impl SuperIo {
                             io.inb(chip.base + 6)
                         }
                         Family::Nct679x => {
-                            io.outb(chip.base + 5, 0x4E)?;
-                            io.outb(chip.base + 6, (address >> 8) as u8)?;
+                            let bank = (address >> 8) as u8;
+                            if last_bank != Some(bank) {
+                                io.outb(chip.base + 5, 0x4E)?;
+                                io.outb(chip.base + 6, bank)?;
+                                last_bank = Some(bank);
+                            }
                             io.outb(chip.base + 5, address as u8)?;
                             io.inb(chip.base + 6)
                         }

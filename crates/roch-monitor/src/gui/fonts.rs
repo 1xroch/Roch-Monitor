@@ -100,6 +100,21 @@ fn is_font_file(path: &Path) -> bool {
     )
 }
 
+fn finish_families(regular: BTreeMap<String, PathBuf>, bold: BTreeMap<String, PathBuf>) -> Vec<Family> {
+    let mut families: Vec<Family> = regular
+        .into_iter()
+        .map(|(name, path)| Family {
+            monospace: MONOSPACE.iter().any(|m| m.eq_ignore_ascii_case(&name)),
+            bold: bold.get(&name).cloned(),
+            regular: path,
+            name,
+        })
+        .collect();
+    families
+        .sort_by(|a, b| b.monospace.cmp(&a.monospace).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    families
+}
+
 /// Group registry entries into families, fixed-pitch first. Pure, so it can be tested.
 pub fn families_from_entries(entries: &[(String, String)], fonts_dir: &Path) -> Vec<Family> {
     let mut regular: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -126,18 +141,36 @@ pub fn families_from_entries(entries: &[(String, String)], fonts_dir: &Path) -> 
             _ => {}
         }
     }
-    let mut families: Vec<Family> = regular
-        .into_iter()
-        .map(|(name, path)| Family {
-            monospace: MONOSPACE.iter().any(|m| m.eq_ignore_ascii_case(&name)),
-            bold: bold.get(&name).cloned(),
-            regular: path,
-            name,
-        })
-        .collect();
-    families
-        .sort_by(|a, b| b.monospace.cmp(&a.monospace).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    families
+    finish_families(regular, bold)
+}
+
+/// Group `fc-list --format=%{family[0]}\t%{style[0]}\t%{file}\n` output into families without
+/// stripping style words off family names like "Ubuntu Condensed" or "Roboto Medium".
+#[cfg(any(not(windows), test))]
+pub fn families_from_fc_list(output: &str) -> Vec<Family> {
+    let mut regular: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut bold: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for line in output.lines() {
+        let mut columns = line.splitn(3, '\t');
+        let (Some(family), Some(style), Some(path)) = (columns.next(), columns.next(), columns.next()) else {
+            continue;
+        };
+        let family = family.trim();
+        let path = PathBuf::from(path);
+        if family.is_empty() || !is_font_file(&path) {
+            continue;
+        }
+        match style.trim() {
+            "" | "Book" | "Regular" | "Normal" | "Roman" => {
+                regular.entry(family.to_owned()).or_insert(path);
+            }
+            "Bold" => {
+                bold.entry(family.to_owned()).or_insert(path);
+            }
+            _ => {}
+        }
+    }
+    finish_families(regular, bold)
 }
 
 #[cfg(windows)]
@@ -175,21 +208,7 @@ fn scan() -> Vec<Family> {
     if !output.status.success() {
         return Vec::new();
     }
-    let entries: Vec<_> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut columns = line.splitn(3, '\t');
-            let family = columns.next()?;
-            let style = columns.next()?;
-            let path = columns.next()?;
-            match style {
-                "" | "Book" | "Regular" | "Normal" | "Roman" => Some((family.to_owned(), path.to_owned())),
-                "Bold" => Some((format!("{family} Bold"), path.to_owned())),
-                _ => None,
-            }
-        })
-        .collect();
-    families_from_entries(&entries, Path::new("/"))
+    families_from_fc_list(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Every installed family, read once: a font installed while the window is open shows on the next
@@ -230,6 +249,22 @@ mod tests {
         assert_eq!(names, vec!["Consolas", "Arial"]);
         assert_eq!(families[0].bold.as_deref(), Some(dir.join("consolab.ttf").as_path()));
         assert!(families[1].bold.is_none());
+    }
+
+    #[test]
+    fn fc_list_keeps_families_ending_in_style_words() {
+        let out = "\
+Ubuntu Condensed\tRegular\t/usr/share/fonts/Ubuntu-C.ttf
+Ubuntu Condensed\tBold\t/usr/share/fonts/Ubuntu-CB.ttf
+Roboto Medium\tRegular\t/usr/share/fonts/Roboto-Medium.ttf
+Liberation Mono\tRegular\t/usr/share/fonts/LiberationMono-Regular.ttf
+Liberation Mono\tBold\t/usr/share/fonts/LiberationMono-Bold.ttf
+";
+        let families = families_from_fc_list(out);
+        let names: Vec<&str> = families.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["Liberation Mono", "Roboto Medium", "Ubuntu Condensed"]);
+        assert!(families[0].monospace && families[0].bold.is_some());
+        assert!(families[2].bold.is_some());
     }
 
     #[cfg(windows)]

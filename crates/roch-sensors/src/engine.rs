@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,11 @@ pub trait Source: Send {
     }
 
     fn fast_poll(&mut self, _out: &mut Batch) {}
+
+    /// True once a source's backing helper has exited and cannot produce further readings.
+    fn is_finished(&self) -> bool {
+        false
+    }
 }
 
 /// A source is built on its own thread, because finding the hardware is itself a read: a Super I/O
@@ -224,6 +229,10 @@ pub struct Shared {
     state: Mutex<State>,
     interval_ms: AtomicU64,
     stop: AtomicBool,
+    /// Notified whenever `stop` is set or `interval_ms` changes, so source threads sleep until the
+    /// exact deadline instead of waking every 50 ms.
+    wake_seq: Mutex<u64>,
+    wake: Condvar,
     repaint: Mutex<Option<Repaint>>,
     epoch: Instant,
 }
@@ -250,6 +259,12 @@ impl Shared {
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
+
+    fn wake_all(&self) {
+        let mut seq = self.wake_seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.wake.notify_all();
+    }
 }
 
 pub struct Engine {
@@ -268,6 +283,8 @@ impl Engine {
             state: Mutex::new(State::new(history_capacity)),
             interval_ms: AtomicU64::new(interval_ms.max(MIN_INTERVAL_MS)),
             stop: AtomicBool::new(false),
+            wake_seq: Mutex::new(0),
+            wake: Condvar::new(),
             repaint: Mutex::new(None),
             epoch: Instant::now(),
         });
@@ -279,17 +296,29 @@ impl Engine {
     }
 
     pub fn add_source(&mut self, name: String, factory: Factory) {
+        self.threads.retain(|t| !t.is_finished());
         let index = {
             let mut state = self.shared.lock();
-            let index = state.sources.len();
-            state.sources.push(SourceStatus {
-                name: name.clone(),
-                status: "Starting…".into(),
-                last_poll: Duration::ZERO,
-                polls: 0,
-                failed: false,
-            });
-            index
+            if let Some(existing) = state.sources.iter().position(|s| s.name == name) {
+                state.sources[existing] = SourceStatus {
+                    name: name.clone(),
+                    status: "Starting…".into(),
+                    last_poll: Duration::ZERO,
+                    polls: 0,
+                    failed: false,
+                };
+                existing
+            } else {
+                let index = state.sources.len();
+                state.sources.push(SourceStatus {
+                    name: name.clone(),
+                    status: "Starting…".into(),
+                    last_poll: Duration::ZERO,
+                    polls: 0,
+                    failed: false,
+                });
+                index
+            }
         };
         let shared = self.shared.clone();
         match std::thread::Builder::new()
@@ -315,6 +344,7 @@ impl Engine {
 
     pub fn set_interval(&self, ms: u64) {
         self.shared.interval_ms.store(ms.max(MIN_INTERVAL_MS), Ordering::Relaxed);
+        self.shared.wake_all();
     }
 
     pub fn interval(&self) -> Duration {
@@ -328,6 +358,7 @@ impl Engine {
 
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.wake_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -340,14 +371,21 @@ impl Drop for Engine {
     }
 }
 
-/// Sleep until `until`, in short steps so a stop request or an interval change is noticed.
-fn sleep_until(shared: &Shared, until: Instant) {
+/// Sleep until `until`, waking immediately if `stop()` is called or `set_interval()` shortens the
+/// deadline relative to `base`.
+fn sleep_until(shared: &Shared, base: Instant, mut until: Instant, track_interval: bool) {
+    let mut seq = shared.wake_seq.lock().unwrap_or_else(|e| e.into_inner());
     while !shared.stopping() {
+        if track_interval {
+            until = until.min(base + shared.interval());
+        }
         let now = Instant::now();
         if now >= until {
             return;
         }
-        std::thread::sleep((until - now).min(Duration::from_millis(50)));
+        let wait = until - now;
+        let (guard, _) = shared.wake.wait_timeout(seq, wait).unwrap_or_else(|e| e.into_inner());
+        seq = guard;
     }
 }
 
@@ -405,8 +443,12 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
             }
         }
         shared.notify();
+        if source.is_finished() {
+            break;
+        }
 
         let interval = shared.interval();
+        let base = next;
         next += interval;
         let now = Instant::now();
         if next < now {
@@ -415,16 +457,33 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
         }
         if let Some(fast) = source.fast_interval() {
             let mut at = Instant::now() + fast;
-            while at + fast / 2 < next && !shared.stopping() {
-                sleep_until(shared, at);
+            while at + fast / 2 < next.min(base + shared.interval()) && !shared.stopping() {
+                sleep_until(shared, base, at, true);
+                if shared.stopping() || Instant::now() >= next.min(base + shared.interval()) {
+                    break;
+                }
                 let mut b = Batch::default();
                 if catch_unwind(AssertUnwindSafe(|| source.fast_poll(&mut b))).is_ok() {
                     shared.lock().apply(index, b, shared.epoch, true);
+                } else {
+                    let mut st = shared.lock();
+                    if let Some(s) = st.sources.get_mut(index) {
+                        s.status = format!("Stopped: {} panicked while reading.", source.name());
+                        s.failed = true;
+                    }
+                    drop(st);
+                    shared.notify();
+                    return;
                 }
                 at += fast;
             }
         }
-        sleep_until(shared, next);
+        sleep_until(shared, base, next, true);
+        // Re-sync `next` if the interval was shortened while sleeping.
+        let shortened = base + shared.interval();
+        if shortened < next {
+            next = shortened;
+        }
     }
 }
 

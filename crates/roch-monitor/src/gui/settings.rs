@@ -88,11 +88,16 @@ impl Settings {
     }
 
     /// Tolerates the byte-order mark Notepad and PowerShell put on a UTF-8 file they have edited,
-    /// and a graph window of zero seconds, which the graphs would divide by.
+    /// and sanitises invalid interval, graph window and graph height values.
     pub fn parse(text: &str) -> Option<Settings> {
         let mut s: Settings = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+        let defaults = Settings::default();
+        s.interval_ms = s.interval_ms.max(roch_sensors::engine::MIN_INTERVAL_MS);
         if s.graph_seconds == 0 {
-            s.graph_seconds = Settings::default().graph_seconds;
+            s.graph_seconds = defaults.graph_seconds;
+        }
+        if !s.graph_height.is_finite() || s.graph_height < 80.0 {
+            s.graph_height = defaults.graph_height;
         }
         Some(s)
     }
@@ -149,6 +154,13 @@ mod tests {
     fn a_zero_graph_window_is_not_kept() {
         let s = Settings::parse("{\"graph_seconds\": 0}").unwrap();
         assert_eq!(s.graph_seconds, Settings::default().graph_seconds);
+    }
+
+    #[test]
+    fn out_of_range_interval_and_graph_height_are_clamped() {
+        let s = Settings::parse(r#"{"interval_ms": 0, "graph_height": -50.0}"#).unwrap();
+        assert_eq!(s.interval_ms, roch_sensors::engine::MIN_INTERVAL_MS);
+        assert_eq!(s.graph_height, Settings::default().graph_height);
     }
 
     #[test]

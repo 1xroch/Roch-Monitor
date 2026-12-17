@@ -157,6 +157,10 @@ impl Source for Power {
     }
 
     fn poll(&mut self, out: &mut Batch) {
+        /// Upper bound for a single package RAPL reading (matches Windows MCHBAR's band). A
+        /// hardware energy counter that resets to 0 on S3 resume would otherwise look like a full
+        /// 262 kJ wrap over a 1 s monotonic interval and permanently poison the session maximum.
+        const MAX_PACKAGE_WATTS: f64 = 1000.0;
         out.status("CPU package power from the kernel powercap energy counters.");
         for package in &mut self.packages {
             let sample = number::<u64>(&package.energy).map(|v| (Instant::now(), v));
@@ -167,7 +171,8 @@ impl Source for Power {
                         .checked_sub(previous)
                         .or_else(|| package.range.checked_sub(previous)?.checked_add(current))?;
                     let seconds = now.duration_since(before).as_secs_f64();
-                    (seconds > 0.0).then(|| micros as f64 / 1e6 / seconds)
+                    let watts = (seconds > 0.0).then(|| micros as f64 / 1e6 / seconds)?;
+                    (0.0..=MAX_PACKAGE_WATTS).contains(&watts).then_some(watts)
                 })
                 .unwrap_or(f64::NAN);
             let sensor = SensorInfo::new(

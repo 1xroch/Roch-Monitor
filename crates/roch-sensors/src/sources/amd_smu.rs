@@ -924,42 +924,48 @@ pub fn cpu_gate(sys: &SystemInfo) -> Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 // The source.
 
-/// Whether this table gives each core's clock: unknown until detection has finished, then yes or
-/// no. The performance-counter clocks (`cpu_load`) stand aside for the per-core MSRs, which on AMD
-/// give effective clocks only, so they wait on this to learn whether anything else gives the
-/// cores' own clocks: on a dual-CCD part, a Ryzen 7000 or a 5000, nothing does.
-static CORE_CLOCKS: AtomicU8 = AtomicU8::new(UNDECIDED);
 const UNDECIDED: u8 = 0;
 const NO_CORE_CLOCKS: u8 = 1;
 const HAS_CORE_CLOCKS: u8 = 2;
 
-/// `None` while detection is still running.
-pub fn core_clocks() -> Option<bool> {
-    match CORE_CLOCKS.load(Ordering::Relaxed) {
-        UNDECIDED => None,
-        state => Some(state == HAS_CORE_CLOCKS),
-    }
-}
+/// Per-engine handoff between `AmdSmu::detect` and `CpuLoad`, so restarting the engine does not
+/// inherit a stale answer from an earlier run.
+#[derive(Clone)]
+pub struct CoreClocksSignal(std::sync::Arc<AtomicU8>);
 
-/// Detection's answer to [`core_clocks`], held while `detect` runs. [`settle`](Self::settle) gives
-/// the answer; dropped without one, as when `detect` panics (the engine catches it and carries on),
-/// it records "no", so the counters' Core Clock rows are not held back for ever. A detection that
-/// hangs instead is the counters' own wait to bound (`cpu_load`).
-pub struct CoreClocksPending(&'static AtomicU8);
-
-impl CoreClocksPending {
+impl CoreClocksSignal {
     pub fn new() -> Self {
-        Self(&CORE_CLOCKS)
+        Self(std::sync::Arc::new(AtomicU8::new(UNDECIDED)))
     }
 
-    pub fn settle(self, yes: bool) {
-        self.0.store(if yes { HAS_CORE_CLOCKS } else { NO_CORE_CLOCKS }, Ordering::Relaxed);
+    /// `None` while detection is still running.
+    pub fn get(&self) -> Option<bool> {
+        match self.0.load(Ordering::Relaxed) {
+            UNDECIDED => None,
+            state => Some(state == HAS_CORE_CLOCKS),
+        }
+    }
+
+    pub fn pending(&self) -> CoreClocksPending {
+        CoreClocksPending(self.0.clone())
     }
 }
 
-impl Default for CoreClocksPending {
+impl Default for CoreClocksSignal {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Detection's answer to [`CoreClocksSignal::get`], held while `detect` runs. [`settle`](Self::settle)
+/// gives the answer; dropped without one, as when `detect` panics (the engine catches it and carries
+/// on), it records "no", so the counters' Core Clock rows are not held back for ever. A detection
+/// that hangs instead is the counters' own wait to bound (`cpu_load`).
+pub struct CoreClocksPending(std::sync::Arc<AtomicU8>);
+
+impl CoreClocksPending {
+    pub fn settle(self, yes: bool) {
+        self.0.store(if yes { HAS_CORE_CLOCKS } else { NO_CORE_CLOCKS }, Ordering::Relaxed);
     }
 }
 
@@ -1984,17 +1990,17 @@ mod tests {
 
     #[test]
     fn a_detection_that_panics_still_answers_no_core_clocks() {
-        static STATE: AtomicU8 = AtomicU8::new(UNDECIDED);
-        let panicked = std::panic::catch_unwind(|| {
-            let _pending = CoreClocksPending(&STATE);
+        let state = std::sync::Arc::new(AtomicU8::new(UNDECIDED));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pending = CoreClocksPending(state.clone());
             panic!("detect fell over");
-        });
+        }));
         assert!(panicked.is_err());
-        assert_eq!(STATE.load(Ordering::Relaxed), NO_CORE_CLOCKS, "not left undecided");
+        assert_eq!(state.load(Ordering::Relaxed), NO_CORE_CLOCKS, "not left undecided");
         // An answer given stands; the guard's drop does not overwrite it.
-        static ANSWERED: AtomicU8 = AtomicU8::new(UNDECIDED);
-        CoreClocksPending(&ANSWERED).settle(true);
-        assert_eq!(ANSWERED.load(Ordering::Relaxed), HAS_CORE_CLOCKS);
+        let answered = std::sync::Arc::new(AtomicU8::new(UNDECIDED));
+        CoreClocksPending(answered.clone()).settle(true);
+        assert_eq!(answered.load(Ordering::Relaxed), HAS_CORE_CLOCKS);
     }
 
     #[test]

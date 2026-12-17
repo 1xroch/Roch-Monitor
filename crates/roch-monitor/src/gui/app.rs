@@ -52,6 +52,41 @@ enum Action {
     Tray(String),
 }
 
+struct RowCacheKey {
+    layout_revision: u64,
+    search: String,
+    voltages_only: bool,
+    show_hidden: bool,
+    hidden: Vec<String>,
+    collapsed: Vec<String>,
+    expanded: Vec<String>,
+    group_headings: bool,
+}
+
+impl RowCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        layout_revision: u64,
+        search: &str,
+        voltages_only: bool,
+        show_hidden: bool,
+        hidden: &[String],
+        collapsed: &[String],
+        expanded: &[String],
+        group_headings: bool,
+    ) -> bool {
+        self.layout_revision == layout_revision
+            && self.voltages_only == voltages_only
+            && self.show_hidden == show_hidden
+            && self.group_headings == group_headings
+            && self.search == search
+            && self.hidden == hidden
+            && self.collapsed == collapsed
+            && self.expanded == expanded
+    }
+}
+
 pub struct MonitorApp {
     sys: SystemInfo,
     engine: Engine,
@@ -91,6 +126,9 @@ pub struct MonitorApp {
     /// Set by the tray's Exit, so a close-to-tray setting does not swallow it.
     really_close: bool,
     tray_revision: u64,
+    cached_rows: Vec<Row>,
+    cached_rows_key: Option<RowCacheKey>,
+    cached_summary: Option<(u64, String)>,
 }
 
 fn start_engine(ctx: &Context, sys: &SystemInfo, options: Options, settings: &Settings) -> Engine {
@@ -145,11 +183,13 @@ fn pawnio_state(_options: &Options) -> Result<(), String> {
 
 impl MonitorApp {
     pub fn new(ctx: &Context, sys: SystemInfo, settings: Settings, options: Options) -> MonitorApp {
-        let hardware_note = driver_note(&sys, &options, &pawnio_state(&options));
+        let pawnio = pawnio_state(&options);
+        let hardware_note = driver_note(&sys, &options, &pawnio);
         let engine = start_engine(ctx, &sys, options, &settings);
-        Self::with_engine(sys, settings, options, engine, hardware_note, true)
+        Self::with_engine_inner(sys, settings, options, engine, hardware_note, true, pawnio)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_engine(
         sys: SystemInfo,
         settings: Settings,
@@ -158,6 +198,21 @@ impl MonitorApp {
         hardware_note: Option<String>,
         persist: bool,
     ) -> MonitorApp {
+        let pawnio = pawnio_state(&options);
+        Self::with_engine_inner(sys, settings, options, engine, hardware_note, persist, pawnio)
+    }
+
+    fn with_engine_inner(
+        sys: SystemInfo,
+        settings: Settings,
+        options: Options,
+        engine: Engine,
+        hardware_note: Option<String>,
+        persist: bool,
+        pawnio: Result<(), String>,
+    ) -> MonitorApp {
+        #[cfg(not(windows))]
+        let _ = pawnio;
         MonitorApp {
             sys,
             engine,
@@ -174,7 +229,7 @@ impl MonitorApp {
             notice: None,
             hardware_note,
             #[cfg(windows)]
-            pawnio: pawnio_state(&options),
+            pawnio,
             search_id: egui::Id::unique("roch_monitor_search"),
             persist,
             settings_window: SettingsWindow::default(),
@@ -192,6 +247,9 @@ impl MonitorApp {
             start_hidden: false,
             really_close: false,
             tray_revision: u64::MAX,
+            cached_rows: Vec::new(),
+            cached_rows_key: None,
+            cached_summary: None,
         }
     }
 
@@ -288,8 +346,8 @@ impl MonitorApp {
         let st = self.engine.lock();
         let line = |key: &str| -> Option<(String, String, String)> {
             let r = st.sensor(key)?;
-            let numbered = rows::number_gpus(&st);
-            let device = st.device(&r.info.device).map(|d| short_device(d, numbered)).unwrap_or_default();
+            let device =
+                st.device(&r.info.device).map(|d| short_device(d, rows::gpu_number(&st, &d.id))).unwrap_or_default();
             let value = format_value(r.stat.current, &r.info.unit, r.info.decimals);
             // "GPU Temperature" already says whose it is; "Core Max" needs "CPU" in front.
             let name = if r.info.label.starts_with(&device) {
@@ -430,6 +488,9 @@ impl MonitorApp {
         }
         self.engine.stop();
         self.engine = start_engine(ctx, &self.sys, self.options, &self.settings);
+        self.cached_rows.clear();
+        self.cached_rows_key = None;
+        self.cached_summary = None;
     }
 
     fn reset_stats(&mut self) {
@@ -478,26 +539,33 @@ impl MonitorApp {
             });
         });
         if theme::look().show_summary {
-            let mut parts = vec![self.sys.cpu_name(), self.sys.board_name()];
-            let mem = self.sys.memory_summary();
-            if !mem.is_empty() {
-                parts.push(mem);
-            }
-            {
-                let st = self.engine.lock();
-                // Two of the same card read "2× AMD Radeon RX 7900 XT", so the line fits on one row.
-                let mut gpus: Vec<(&str, usize)> = Vec::new();
-                for d in st.ordered_devices().into_iter().filter(|d| d.kind == DeviceKind::Gpu) {
-                    match gpus.iter_mut().find(|(name, _)| *name == d.name) {
-                        Some((_, n)) => *n += 1,
-                        None => gpus.push((&d.name, 1)),
+            let rev = self.engine.lock().layout_revision;
+            let needs_rebuild = self.cached_summary.as_ref().is_none_or(|(r, _)| *r != rev);
+            if needs_rebuild {
+                let mut parts = vec![self.sys.cpu_name(), self.sys.board_name()];
+                let mem = self.sys.memory_summary();
+                if !mem.is_empty() {
+                    parts.push(mem);
+                }
+                {
+                    let st = self.engine.lock();
+                    // Two of the same card read "2× AMD Radeon RX 7900 XT", so the line fits on one row.
+                    let mut gpus: Vec<(&str, usize)> = Vec::new();
+                    for d in st.ordered_devices().into_iter().filter(|d| d.kind == DeviceKind::Gpu) {
+                        match gpus.iter_mut().find(|(name, _)| *name == d.name) {
+                            Some((_, n)) => *n += 1,
+                            None => gpus.push((&d.name, 1)),
+                        }
+                    }
+                    for (name, n) in gpus {
+                        parts.push(if n > 1 { format!("{n}× {name}") } else { name.to_owned() });
                     }
                 }
-                for (name, n) in gpus {
-                    parts.push(if n > 1 { format!("{n}× {name}") } else { name.to_owned() });
-                }
+                self.cached_summary = Some((rev, parts.join("  ·  ")));
             }
-            ui.label(RichText::new(parts.join("  ·  ")).font(theme::regular(body())).color(p.muted));
+            if let Some((_, summary)) = &self.cached_summary {
+                ui.label(RichText::new(summary).font(theme::regular(body())).color(p.muted));
+            }
         }
         ui.add_space(6.0);
 
@@ -611,9 +679,26 @@ impl MonitorApp {
             return;
         }
         if self.options.board_voltages {
-            let state = self.engine.lock();
-            if let Some(source) = state.sources.iter().find(|s| s.name == board_voltages::SOURCE_NAME) {
-                ui.label(RichText::new(&source.status).color(p.muted));
+            let status = {
+                let state = self.engine.lock();
+                state.sources.iter().find(|s| s.name == board_voltages::SOURCE_NAME).map(|s| s.status.clone())
+            };
+            if let Some(status) = status {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&status).color(p.muted));
+                    if status == board_voltages::DISMISSED_STATUS
+                        && ui
+                            .add_enabled(self.logger.is_none(), egui::Button::new("Try again"))
+                            .on_hover_text("Request administrator access for the board voltage reader again")
+                            .on_disabled_hover_text(
+                                "Stop the CSV log first so the new voltages can be included in the next log.",
+                            )
+                            .clicked()
+                    {
+                        let (name, factory) = board_voltages::factory(&self.sys);
+                        self.engine.add_source(name, factory);
+                    }
+                });
             }
         } else if ui
             .add_enabled(self.logger.is_none(), egui::Button::new("Read board voltages"))
@@ -659,22 +744,46 @@ impl MonitorApp {
         }
         painter.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, p.border));
 
-        let list = {
+        {
             let st = self.engine.lock();
-            rows::build(
-                &st,
-                &rows::View {
-                    search: &self.search,
-                    only: self.voltages_only.then_some(Group::Voltages),
-                    hidden: &self.settings.hidden,
+            let cache_hit = self.cached_rows_key.as_ref().is_some_and(|k| {
+                k.matches(
+                    st.layout_revision,
+                    &self.search,
+                    self.voltages_only,
+                    self.show_hidden,
+                    &self.settings.hidden,
+                    &self.settings.collapsed,
+                    &self.settings.expanded,
+                    self.settings.appearance.group_headings,
+                )
+            });
+            if !cache_hit {
+                self.cached_rows = rows::build(
+                    &st,
+                    &rows::View {
+                        search: &self.search,
+                        only: self.voltages_only.then_some(Group::Voltages),
+                        hidden: &self.settings.hidden,
+                        show_hidden: self.show_hidden,
+                        collapsed: &self.settings.collapsed,
+                        expanded: &self.settings.expanded,
+                        group_headings: self.settings.appearance.group_headings,
+                    },
+                );
+                self.cached_rows_key = Some(RowCacheKey {
+                    layout_revision: st.layout_revision,
+                    search: self.search.clone(),
+                    voltages_only: self.voltages_only,
                     show_hidden: self.show_hidden,
-                    collapsed: &self.settings.collapsed,
-                    expanded: &self.settings.expanded,
+                    hidden: self.settings.hidden.clone(),
+                    collapsed: self.settings.collapsed.clone(),
+                    expanded: self.settings.expanded.clone(),
                     group_headings: self.settings.appearance.group_headings,
-                },
-            )
-        };
-        if list.is_empty() {
+                });
+            }
+        }
+        if self.cached_rows.is_empty() {
             ui.add_space(30.0);
             let text = if !self.search.is_empty() {
                 "No sensor matches the search."
@@ -687,23 +796,25 @@ impl MonitorApp {
             return;
         }
 
-        let graphs = self.settings.graphs.clone();
-        let hidden = self.settings.hidden.clone();
-        let in_tray = self.settings.tray_sensors.clone();
-        let stale_after = (self.engine.interval() * 3).max(Duration::from_secs(5));
+        let list = &self.cached_rows;
+        let graphs = &self.settings.graphs;
+        let hidden = &self.settings.hidden;
+        let in_tray = &self.settings.tray_sensors;
+        let engine = &self.engine;
+        let stale_after = (engine.interval() * 3).max(Duration::from_secs(5));
         let mut actions = Vec::new();
         ui.scope(|ui| {
             style_scrollbar(ui, p);
             ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row(), list.len(), |ui, range| {
-                let st = self.engine.lock();
+                let st = engine.lock();
                 // Bands count only the sensor rows of one device, so they alternate whatever is open.
-                let mut band = band_index_before(&list, range.start);
+                let mut band = band_index_before(list, range.start);
                 for row in &list[range] {
                     if matches!(row, Row::Device { .. }) {
                         band = 0;
                     }
-                    draw_row(ui, &st, row, &mut band, p, &graphs, &hidden, &in_tray, stale_after, &mut actions);
+                    draw_row(ui, &st, row, &mut band, p, graphs, hidden, in_tray, stale_after, &mut actions);
                 }
             });
         });
@@ -794,7 +905,7 @@ impl MonitorApp {
         let (series, now) = {
             let st = self.engine.lock();
             let now = self.engine.shared().epoch().elapsed().as_secs_f32();
-            let numbered = rows::number_gpus(&st);
+            let t0 = now - self.settings.graph_seconds as f32;
             let series: Vec<Series> = self
                 .settings
                 .graphs
@@ -802,14 +913,17 @@ impl MonitorApp {
                 .enumerate()
                 .filter_map(|(i, key)| {
                     let row = st.sensor(key)?;
-                    let short = st.device(&row.info.device).map(|d| short_device(d, numbered)).unwrap_or_default();
+                    let short = st
+                        .device(&row.info.device)
+                        .map(|d| short_device(d, rows::gpu_number(&st, &d.id)))
+                        .unwrap_or_default();
                     Some(Series {
                         key: key.clone(),
                         label: format!("{} · {}", row.info.label, short),
                         unit: row.info.unit.clone(),
                         decimals: row.info.decimals,
                         color: p.series(i),
-                        points: row.history.points().copied().collect(),
+                        points: row.history.points_since(t0),
                         current: row.stat.current,
                     })
                 })
@@ -833,10 +947,14 @@ impl MonitorApp {
         };
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new(format!("Running: {}", report::hms(elapsed))).color(p.text));
+            let poll_label = INTERVALS
+                .iter()
+                .find(|(ms, _)| *ms == self.settings.interval_ms)
+                .map(|(_, l)| (*l).to_owned())
+                .unwrap_or_else(|| format!("{} ms", self.settings.interval_ms));
             ui.label(
                 RichText::new(format!(
-                    "·  {sensors} sensors  ·  poll {}  ·  slowest source {:.1} ms",
-                    INTERVALS.iter().find(|(ms, _)| *ms == self.settings.interval_ms).map_or("?", |(_, l)| l),
+                    "·  {sensors} sensors  ·  poll {poll_label}  ·  slowest source {:.1} ms",
                     slowest.as_secs_f64() * 1000.0
                 ))
                 .color(p.muted),
@@ -849,7 +967,12 @@ impl MonitorApp {
                     )
                     .sense(Sense::click()),
                 );
-                if link.on_hover_text("Show the log file in Explorer").clicked() {
+                let reveal_tip = if cfg!(windows) {
+                    "Show the log file in Explorer"
+                } else {
+                    "Show the log file in the file manager"
+                };
+                if link.on_hover_text(reveal_tip).clicked() {
                     super::native::reveal(l.path());
                 }
             }
@@ -1003,14 +1126,16 @@ impl MonitorApp {
         let before = self.settings.clone();
         let (sensors, sensor_names) = {
             let st = self.engine.lock();
-            let numbered = rows::number_gpus(&st);
             let names = self
                 .settings
                 .tray_sensors
                 .iter()
                 .filter_map(|key| {
                     let r = st.sensor(key)?;
-                    let device = st.device(&r.info.device).map(|d| short_device(d, numbered)).unwrap_or_default();
+                    let device = st
+                        .device(&r.info.device)
+                        .map(|d| short_device(d, rows::gpu_number(&st, &d.id)))
+                        .unwrap_or_default();
                     Some((key.clone(), format!("{device} · {}", r.info.label)))
                 })
                 .collect::<Vec<_>>();
@@ -1078,14 +1203,14 @@ impl MonitorApp {
 }
 
 /// A device as a graph legend names it: short enough that several series fit on one line.
-fn short_device(d: &roch_sensors::model::DeviceInfo, numbered_gpus: bool) -> String {
+fn short_device(d: &roch_sensors::model::DeviceInfo, gpu_rank: Option<usize>) -> String {
     match d.kind {
         DeviceKind::Cpu => "CPU".into(),
         DeviceKind::Board => "Board".into(),
         DeviceKind::System => "System".into(),
         DeviceKind::Memory => "Memory".into(),
         DeviceKind::Errors => "WHEA".into(),
-        DeviceKind::Gpu => rows::device_tag(d, numbered_gpus),
+        DeviceKind::Gpu => rows::device_tag(d, gpu_rank),
         // "DIMM A2: G Skill Intl F4-..." -> "DIMM A2".
         DeviceKind::Dimm => d.name.split(':').next().unwrap_or(&d.name).to_owned(),
         DeviceKind::Drive | DeviceKind::Network => {
@@ -1269,21 +1394,13 @@ fn draw_row(
                     actions.push(Action::Graph(s.info.key.clone(), ctrl));
                 }
             }
-            let key = s.info.key.clone();
-            let line = format!(
-                "{}: {}  (min {}, max {}, avg {})",
-                s.info.label,
-                format_value(s.stat.current, u, d),
-                format_value(s.stat.minimum, u, d),
-                format_value(s.stat.maximum, u, d),
-                format_value(s.stat.average(), u, d)
-            );
+            let key = s.info.key.as_str();
             let resp = if in_name {
                 let mut tip = s.info.label.clone();
                 if !s.info.source.is_empty() {
                     tip.push_str(&format!("\n{}", s.info.source));
                 }
-                tip.push_str(&format!("\n{}  ·  {} samples", s.info.key, s.stat.samples()));
+                tip.push_str(&format!("\n{key}  ·  {} samples", s.stat.samples()));
                 if *children > 0 {
                     tip.push_str("\nClick the name to show or hide the per-thread rows.");
                 }
@@ -1291,47 +1408,55 @@ fn draw_row(
             } else {
                 resp
             };
-            let already_hidden = hidden.contains(&key);
             resp.context_menu(|ui| {
                 let graph_label = if graphed.is_some() { "Remove from graph" } else { "Graph" };
                 if ui.button(graph_label).clicked() {
-                    actions.push(Action::Graph(key.clone(), true));
+                    actions.push(Action::Graph(key.to_owned(), true));
                     ui.close();
                 }
                 if *children > 0
                     && ui.button(if *expanded { "Fold per-thread rows" } else { "Show per-thread rows" }).clicked()
                 {
-                    actions.push(Action::ToggleExpand(key.clone()));
+                    actions.push(Action::ToggleExpand(key.to_owned()));
                     ui.close();
                 }
                 if ui.button("Reset this sensor's statistics").clicked() {
-                    actions.push(Action::ResetSensor(key.clone()));
+                    actions.push(Action::ResetSensor(key.to_owned()));
                     ui.close();
                 }
                 if ui.button("Copy").clicked() {
-                    actions.push(Action::Copy(line.clone()));
+                    let line = format!(
+                        "{}: {}  (min {}, max {}, avg {})",
+                        s.info.label,
+                        format_value(s.stat.current, u, d),
+                        format_value(s.stat.minimum, u, d),
+                        format_value(s.stat.maximum, u, d),
+                        format_value(s.stat.average(), u, d)
+                    );
+                    actions.push(Action::Copy(line));
                     ui.close();
                 }
                 if cfg!(windows) {
-                    let tray_label = if in_tray.contains(&key) { "Remove from tray" } else { "Show in tray" };
-                    let full = in_tray.len() >= super::settings::MAX_TRAY_SENSORS && !in_tray.contains(&key);
+                    let is_in_tray = in_tray.iter().any(|k| k == key);
+                    let tray_label = if is_in_tray { "Remove from tray" } else { "Show in tray" };
+                    let full = in_tray.len() >= super::settings::MAX_TRAY_SENSORS && !is_in_tray;
                     if ui
                         .add_enabled(!full, egui::Button::new(tray_label))
                         .on_disabled_hover_text("Six sensors are in the tray already")
                         .clicked()
                     {
-                        actions.push(Action::Tray(key.clone()));
+                        actions.push(Action::Tray(key.to_owned()));
                         ui.close();
                     }
                 }
                 ui.separator();
-                if already_hidden {
+                if hidden.iter().any(|k| k == key) {
                     if ui.button("Unhide sensor").clicked() {
-                        actions.push(Action::Unhide(key.clone()));
+                        actions.push(Action::Unhide(key.to_owned()));
                         ui.close();
                     }
                 } else if ui.button("Hide sensor").clicked() {
-                    actions.push(Action::Hide(key.clone()));
+                    actions.push(Action::Hide(key.to_owned()));
                     ui.close();
                 }
             });
@@ -1363,16 +1488,25 @@ impl eframe::App for MonitorApp {
             // Follow Windows has to look again now and then, frame or no frame.
             ctx.request_repaint_after(SYSTEM_THEME_CHECK);
         }
-        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+        if !self.hidden
+            && ctx.input(|i| i.viewport().minimized != Some(true))
+            && let Some(r) = ctx.input(|i| i.viewport().inner_rect)
+        {
             // In the window's own units, not egui's zoomed points, so a 150% scale does not shrink
             // the window it reopens at.
             let zoom = ctx.zoom_factor();
-            self.settings.window_size = Some([(r.width() * zoom).round(), (r.height() * zoom).round()]);
+            let w = (r.width() * zoom).round();
+            let h = (r.height() * zoom).round();
+            if w.is_finite() && h.is_finite() && w >= 200.0 && h >= 200.0 {
+                self.settings.window_size = Some([w, h]);
+            }
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.draw(ui);
+        if !self.hidden {
+            self.draw(ui);
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

@@ -38,10 +38,14 @@ const CPU: &str = "cpu";
 
 pub struct CpuLoad {
     query: Query,
+    /// When `false`, only `% Processor Time` (at counter index 0) was opened because MSRs already
+    /// supply all clock rows.
+    with_clock_counters: bool,
     device: DeviceInfo,
     sys: SystemInfo,
     /// Whether the per-core MSRs are being read, which give the effective clocks (see [`clock_rows`]).
     msr: bool,
+    smu_clocks: amd_smu::CoreClocksSignal,
     /// The SMU PM table's answer to whether it gives each core's clock, once there is one, and
     /// kept from then on so rows do not come and go.
     pm_core_clocks: Option<bool>,
@@ -71,15 +75,26 @@ pub fn clock_rows(msr: bool, vendor: Vendor, pm_core_clocks: Option<bool>) -> (b
 }
 
 impl CpuLoad {
-    pub fn detect(sys: &SystemInfo, out: &mut Batch, msr: bool) -> Option<CpuLoad> {
+    pub fn detect(
+        sys: &SystemInfo,
+        out: &mut Batch,
+        msr: bool,
+        smu_clocks: amd_smu::CoreClocksSignal,
+    ) -> Option<CpuLoad> {
+        let with_clock_counters = !(msr && sys.vendor() != Vendor::Amd);
         // "Processor Information" rather than "Processor": the older object does not break out
         // processor groups and reports nothing useful past 64 threads.
-        let Some(mut query) = Query::open(&[
-            r"\Processor Information(*)\% Processor Performance",
-            r"\Processor Information(*)\% Processor Utility",
-            r"\Processor Information(_Total)\Processor Frequency",
-            r"\Processor Information(*)\% Processor Time",
-        ]) else {
+        let counters: &[&str] = if with_clock_counters {
+            &[
+                r"\Processor Information(*)\% Processor Performance",
+                r"\Processor Information(*)\% Processor Utility",
+                r"\Processor Information(_Total)\Processor Frequency",
+                r"\Processor Information(*)\% Processor Time",
+            ]
+        } else {
+            &[r"\Processor Information(*)\% Processor Time"]
+        };
+        let Some(mut query) = Query::open(counters) else {
             out.status("CPU clocks and usage: the Processor Information performance counters did not open.");
             return None;
         };
@@ -87,9 +102,11 @@ impl CpuLoad {
         query.collect();
         Some(CpuLoad {
             query,
+            with_clock_counters,
             device: cpu_device(sys),
             sys: sys.clone(),
             msr,
+            smu_clocks,
             pm_core_clocks: None,
             started: Instant::now(),
         })
@@ -129,14 +146,18 @@ impl Source for CpuLoad {
             // The baseline, or a tick too soon after the last: no reading rather than a wrong one.
             return;
         }
-        let time = self.query.array(TIME);
-        let nominal = self.query.instance(FREQUENCY, "_Total").filter(|&f| f > 0.0 && f < 100_000.0);
+        let time = self.query.array(if self.with_clock_counters { TIME } else { 0 });
+        let nominal = if self.with_clock_counters {
+            self.query.instance(FREQUENCY, "_Total").filter(|&f| f > 0.0 && f < 100_000.0)
+        } else {
+            None
+        };
         if self.pm_core_clocks.is_none() {
-            self.pm_core_clocks = pm_answer(amd_smu::core_clocks(), self.started.elapsed());
+            self.pm_core_clocks = pm_answer(self.smu_clocks.get(), self.started.elapsed());
         }
         let (clocks, effective) = clock_rows(self.msr, self.sys.vendor(), self.pm_core_clocks);
         let waiting = self.msr && self.sys.vendor() == Vendor::Amd && self.pm_core_clocks.is_none();
-        let count = per_thread(time.clone()).len();
+        let count = time.iter().filter(|(n, _)| !n.ends_with("_Total")).count();
         let nominal_text = nominal.map_or("unknown".into(), |f| format!("{f:.0} MHz"));
         out.status(match (clocks, effective) {
             (true, true) => format!("Performance counters: {count} logical processors, nominal {nominal_text}."),

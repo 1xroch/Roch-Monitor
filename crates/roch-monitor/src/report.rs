@@ -1,6 +1,7 @@
 //! Everything the monitor is showing, as text or JSON: the command line's `--dump`, and the
 //! window's Save report (HWMonitor's "Save monitoring data").
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use roch_sensors::engine::State;
@@ -11,36 +12,48 @@ pub fn hms(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
 }
 
-/// Sensors of one device, grouped and in declaration order, parents before their children.
-pub fn device_rows(state: &State, device: &str) -> Vec<(Group, Vec<usize>)> {
-    let mut groups: Vec<(Group, Vec<usize>)> = Vec::new();
-    for (i, row) in state.sensors.iter().enumerate() {
-        if row.info.device != device {
-            continue;
-        }
-        match groups.iter_mut().find(|(g, _)| *g == row.info.group) {
-            Some((_, v)) => v.push(i),
-            None => groups.push((row.info.group, vec![i])),
+fn order_group(state: &State, indices: Vec<usize>) -> Vec<usize> {
+    let mut children_of: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for &i in &indices {
+        match state.sensors[i].info.parent.as_deref() {
+            Some(parent) => children_of.entry(parent).or_default().push(i),
+            None => roots.push(i),
         }
     }
-    groups.sort_by_key(|(g, _)| *g);
-    // Children directly after their parent.
-    for (_, v) in &mut groups {
-        let mut ordered = Vec::with_capacity(v.len());
-        for &i in v.iter().filter(|&&i| state.sensors[i].info.parent.is_none()) {
-            ordered.push(i);
-            let key = &state.sensors[i].info.key;
-            ordered.extend(v.iter().copied().filter(|&c| state.sensors[c].info.parent.as_deref() == Some(key)));
+    let mut ordered = Vec::with_capacity(indices.len());
+    for i in roots {
+        ordered.push(i);
+        if let Some(kids) = children_of.remove(state.sensors[i].info.key.as_str()) {
+            ordered.extend(kids);
         }
-        // Orphans (a child whose parent is in another group) go last rather than vanish.
-        for &i in v.iter() {
-            if !ordered.contains(&i) {
+    }
+    // Orphans (a child whose parent is in another group) go last in declaration order.
+    if !children_of.is_empty() {
+        for &i in &indices {
+            if let Some(parent) = state.sensors[i].info.parent.as_deref()
+                && children_of.contains_key(parent)
+            {
                 ordered.push(i);
             }
         }
-        *v = ordered;
     }
-    groups
+    ordered
+}
+
+/// Every device's sensors, grouped and in declaration order, in one pass over `state.sensors`.
+pub fn all_device_rows(state: &State) -> HashMap<&str, Vec<(Group, Vec<usize>)>> {
+    let mut by_device: HashMap<&str, BTreeMap<Group, Vec<usize>>> = HashMap::new();
+    for (i, row) in state.sensors.iter().enumerate() {
+        by_device.entry(row.info.device.as_str()).or_default().entry(row.info.group).or_default().push(i);
+    }
+    by_device
+        .into_iter()
+        .map(|(device, groups)| {
+            let ordered = groups.into_iter().map(|(g, list)| (g, order_group(state, list))).collect();
+            (device, ordered)
+        })
+        .collect()
 }
 
 pub fn text(state: &State, sys: &SystemInfo) -> String {
@@ -61,8 +74,11 @@ pub fn text(state: &State, sys: &SystemInfo) -> String {
         writeln!(s, "Running    {} since the statistics were last reset", hms(state.stats_since.elapsed().as_secs()));
     let _ = writeln!(s);
     let _ = writeln!(s, "{:<44}{:>14}{:>14}{:>14}{:>14}", "Sensor", "Current", "Minimum", "Maximum", "Average");
+    let mut grouped = all_device_rows(state);
     for d in state.ordered_devices() {
-        let rows = device_rows(state, &d.id);
+        let Some(rows) = grouped.remove(d.id.as_str()) else {
+            continue;
+        };
         if rows.is_empty() {
             continue;
         }
@@ -104,11 +120,14 @@ pub fn text(state: &State, sys: &SystemInfo) -> String {
 
 pub fn json(state: &State, sys: &SystemInfo) -> serde_json::Value {
     let num = |v: f64| if v.is_finite() { serde_json::json!(v) } else { serde_json::Value::Null };
+    let mut grouped = all_device_rows(state);
     let devices: Vec<serde_json::Value> = state
         .ordered_devices()
         .into_iter()
         .map(|d| {
-            let sensors: Vec<serde_json::Value> = device_rows(state, &d.id)
+            let sensors: Vec<serde_json::Value> = grouped
+                .remove(d.id.as_str())
+                .unwrap_or_default()
                 .into_iter()
                 .flat_map(|(_, list)| list)
                 .map(|i| {

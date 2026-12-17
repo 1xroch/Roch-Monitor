@@ -1,6 +1,5 @@
 //! Port I/O and physical reads through inpoutx64 (Roch Viewer's `lowlevel_io` + `read`), the
-//! fallback for machines without PawnIO (see `hw::pawnio`), and the one way to the AMD SMU's PM
-//! table for now.
+//! fallback for machines without PawnIO (see `hw::pawnio`) or without its RyzenSMU module.
 //!
 //! The driver is not distributed with Roch Monitor, for the reasons Roch Viewer gives in its
 //! third-party notices: it is a well-known low-level access component and, for the same reason,

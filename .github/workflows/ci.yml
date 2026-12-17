@@ -115,13 +115,13 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build
-        run: cargo build --release -p roch-monitor
+        run: cargo build --release --locked -p roch-monitor
 
       # The command line on a machine with no driver: every source either reads or says why not.
       - name: Smoke-test the command line

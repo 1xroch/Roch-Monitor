@@ -150,7 +150,9 @@ fn module_device(sys: &SystemInfo, slot: usize, detail: String) -> DeviceInfo {
             } else {
                 format!("{maker} {part}")
             };
-            (format!("DIMM {name}: {}", who.trim()), format!("{} GB", m.size_mb / 1024))
+            let who = who.trim();
+            let title = if who.is_empty() { format!("DIMM {name}") } else { format!("DIMM {name}: {who}") };
+            (title, format!("{} GB", m.size_mb / 1024))
         }
         None => (format!("DIMM {name}"), String::new()),
     };
@@ -214,10 +216,11 @@ impl Dimms {
             for &controller in bus.controllers() {
                 if generation != Some("DDR4") {
                     for hub in SPD_HUBS {
-                        let ty = [s.read_ddr5_byte(controller, hub, 0x00), s.read_ddr5_byte(controller, hub, 0x01)];
-                        count(matches!(ty[0], Err(SmbusError::Timeout)));
-                        // Believed only once the device identifies as an SPD5 hub.
-                        if ty != [Ok(HUB_TYPE[0]), Ok(HUB_TYPE[1])] {
+                        // Short-circuit byte 0x01 when byte 0x00 already fails or does not match
+                        // the SPD5 hub type, halving empty-slot SMBus timeout latency at startup.
+                        let b0 = s.read_ddr5_byte(controller, hub, 0x00);
+                        count(matches!(b0, Err(SmbusError::Timeout)));
+                        if b0 != Ok(HUB_TYPE[0]) || s.read_ddr5_byte(controller, hub, 0x01) != Ok(HUB_TYPE[1]) {
                             continue;
                         }
                         let slot = (hub - SPD_HUBS.start) as usize;

@@ -23,8 +23,8 @@ Studio's and GPL-3.0-or-later.
 
 On a machine without PawnIO, the board, DIMM and memory-controller sensors fall back to a
 low-level access driver that reads physical memory, PCI configuration space and I/O ports, and the
-AMD SMU's PM table is read through it in any case. Roch Monitor uses inpout32/64 by Highresolution
-Enterprises (www.highrez.co.uk), which reports:
+AMD SMU's PM table falls back to it where PawnIO's RyzenSMU module is not installed. Roch Monitor
+uses inpout32/64 by Highresolution Enterprises (www.highrez.co.uk), which reports:
 
     Copyright (c) 2008 Highresolution Enterprises.
     Portions Copyright (c) Logix4u.
@@ -89,6 +89,6 @@ or data file from any of them is included, and none is required to run Roch Moni
 ## Fonts
 
 The window loads Consolas and Segoe UI Symbol on Windows, or Liberation Mono and Noto Sans
-Symbols 2 on Linux when installed. egui's built-in fonts are compiled in as the fallback;
+Symbols 2 on Linux when installed. On Linux, egui's built-in fonts are compiled in as the fallback;
 their licences (Hack: MIT and the Bitstream Vera licence; Ubuntu Light: Ubuntu Font Licence 1.0;
 Noto Emoji and emoji-icon-font: SIL OFL 1.1 and MIT) ship with the `epaint_default_fonts` crate.

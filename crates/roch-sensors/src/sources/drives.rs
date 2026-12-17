@@ -19,6 +19,7 @@ const WRITE: usize = 2;
 struct Drive {
     number: u32,
     device: DeviceInfo,
+    letters: String,
     sensors: usize,
     nvme: bool,
 }
@@ -213,6 +214,7 @@ impl Drives {
             drives.push(Drive {
                 number,
                 device: DeviceInfo::new(format!("drive{number}"), DeviceKind::Drive, name).detail(detail).order(number),
+                letters: String::new(),
                 sensors: imp::temperatures(&h).len(),
                 nvme: id.bus == "NVMe",
             });
@@ -258,24 +260,35 @@ impl Source for Drives {
             self.drives.len()
         ));
         for d in &mut self.drives {
-            let mut device = d.device.clone();
             if let Some(l) = letters.get(&d.number).filter(|l| !l.is_empty()) {
-                device.detail = format!("{} · {l}", device.detail);
+                d.letters.clone_from(l);
+            }
+            let mut device = d.device.clone();
+            if !d.letters.is_empty() {
+                device.detail = format!("{} · {}", device.detail, d.letters);
             }
             let dev = device.id.clone();
             out.device(device);
             #[cfg(windows)]
-            if d.sensors > 0
-                && let Some(h) = imp::open(d.number)
-            {
-                for (i, (index, t)) in imp::temperatures(&h).into_iter().enumerate() {
-                    let label = temperature_label(d.nvme, i, index);
-                    let t = if (-40.0..=150.0).contains(&t) && t != 0.0 { t } else { f64::NAN };
-                    out.put(
-                        &SensorInfo::new(&dev, format!("temp{i}"), Group::Temperatures, label, "°C", 0)
-                            .source("IOCTL_STORAGE_QUERY_PROPERTY, StorageDeviceTemperatureProperty"),
-                        t,
-                    );
+            if d.sensors > 0 {
+                if let Some(h) = imp::open(d.number) {
+                    let temps = imp::temperatures(&h);
+                    for (i, (index, t)) in temps.iter().copied().enumerate() {
+                        let label = temperature_label(d.nvme, i, index);
+                        let t = if (-40.0..=150.0).contains(&t) && t != 0.0 { t } else { f64::NAN };
+                        out.put(
+                            &SensorInfo::new(&dev, format!("temp{i}"), Group::Temperatures, label, "°C", 0)
+                                .source("IOCTL_STORAGE_QUERY_PROPERTY, StorageDeviceTemperatureProperty"),
+                            t,
+                        );
+                    }
+                    for i in temps.len()..d.sensors {
+                        out.value(format!("{dev}/temp{i}"), f64::NAN);
+                    }
+                } else {
+                    for i in 0..d.sensors {
+                        out.value(format!("{dev}/temp{i}"), f64::NAN);
+                    }
                 }
             }
             if let Some(c) = counters.get(&d.number) {

@@ -1,19 +1,19 @@
 //! CSV logging, the way HWiNFO logs: one row per interval, one column per sensor, the columns fixed
 //! when logging starts so a spreadsheet can read the whole file.
 
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use roch_sensors::engine::Shared;
-use roch_sensors::model::format_plain;
 
 pub struct CsvLogger {
-    stop: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
     rows: Arc<AtomicU64>,
     path: PathBuf,
@@ -44,12 +44,17 @@ pub fn timestamped_name() -> String {
     format!("RochMonitor_{}.csv", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"))
 }
 
+fn create_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
 impl CsvLogger {
     /// Start writing to `path`. `skip` are sensor keys left out (the ones hidden in the window).
     pub fn start(shared: Arc<Shared>, path: &Path, skip: &[String]) -> std::io::Result<CsvLogger> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        create_parent_dir(path)?;
         let mut out = BufWriter::new(File::create(path)?);
         let columns: Vec<(usize, u8)> = {
             let st = shared.lock();
@@ -79,38 +84,54 @@ impl CsvLogger {
             cols
         };
         out.flush()?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let rows = Arc::new(AtomicU64::new(0));
         let thread = {
-            let (stop, rows) = (stop.clone(), rows.clone());
+            let (stop_signal, rows) = (stop_signal.clone(), rows.clone());
             std::thread::Builder::new().name("Roch Monitor: CSV log".into()).spawn(move || {
                 let mut next = Instant::now();
-                while !stop.load(Ordering::Relaxed) {
+                let mut line = String::with_capacity(columns.len() * 10 + 32);
+                let (lock, cvar) = &*stop_signal;
+                loop {
+                    if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+                        break;
+                    }
                     let now = chrono::Local::now();
-                    let line = {
+                    line.clear();
+                    let _ = write!(line, "{},{}", now.format("%d.%m.%Y"), now.format("%H:%M:%S%.3f"));
+                    {
                         let st = shared.lock();
-                        let mut cells =
-                            vec![now.format("%d.%m.%Y").to_string(), now.format("%H:%M:%S%.3f").to_string()];
                         for &(i, decimals) in &columns {
-                            cells.push(
-                                st.sensors.get(i).map_or(String::new(), |r| format_plain(r.stat.current, decimals)),
-                            );
+                            line.push(',');
+                            if let Some(r) = st.sensors.get(i)
+                                && r.stat.current.is_finite()
+                            {
+                                let _ = write!(line, "{:.*}", decimals as usize, r.stat.current);
+                            }
                         }
-                        cells.join(",")
-                    };
+                    }
                     if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
                         break;
                     }
                     rows.fetch_add(1, Ordering::Relaxed);
                     next = next_row(next, shared.interval(), Instant::now());
-                    while !stop.load(Ordering::Relaxed) && Instant::now() < next {
-                        std::thread::sleep((next - Instant::now()).min(Duration::from_millis(50)));
+                    let mut stopping = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*stopping {
+                        let now = Instant::now();
+                        if now >= next {
+                            break;
+                        }
+                        let (guard, _) = cvar.wait_timeout(stopping, next - now).unwrap_or_else(|e| e.into_inner());
+                        stopping = guard;
+                    }
+                    if *stopping {
+                        break;
                     }
                 }
                 let _ = out.flush();
             })?
         };
-        Ok(CsvLogger { stop, thread: Some(thread), rows, path: path.to_path_buf() })
+        Ok(CsvLogger { stop_signal, thread: Some(thread), rows, path: path.to_path_buf() })
     }
 
     pub fn path(&self) -> &Path {
@@ -122,7 +143,9 @@ impl CsvLogger {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.stop_signal;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -157,5 +180,10 @@ mod tests {
         let woke = t0 + Duration::from_secs(3600);
         assert_eq!(next_row(t0, second, woke), woke);
         assert_eq!(next_row(woke, second, woke + Duration::from_millis(5)), woke + second);
+    }
+
+    #[test]
+    fn bare_filename_does_not_fail_parent_directory_creation() {
+        assert!(create_parent_dir(Path::new("out.csv")).is_ok());
     }
 }

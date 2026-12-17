@@ -122,6 +122,10 @@ pub fn reveal(path: &Path) {
 
 #[cfg(not(windows))]
 pub fn reveal(path: &Path) {
-    let folder = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+    let folder = if path.is_dir() {
+        path
+    } else {
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    };
     let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
 }

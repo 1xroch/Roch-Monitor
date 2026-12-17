@@ -3,7 +3,7 @@
 //! the loopback, the virtual switches and the filter drivers stacked on a real adapter are not
 //! separate networks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::engine::{Batch, Source};
@@ -79,6 +79,7 @@ struct Seen {
 
 pub struct Network {
     seen: HashMap<u64, Seen>,
+    declared: HashSet<u64>,
 }
 
 impl Network {
@@ -88,7 +89,7 @@ impl Network {
             .into_iter()
             .map(|i| (i.luid, Seen { first: (i.in_octets, i.out_octets), last: (i.in_octets, i.out_octets, now) }))
             .collect();
-        Network { seen }
+        Network { seen, declared: HashSet::new() }
     }
 }
 
@@ -107,7 +108,10 @@ impl Source for Network {
         let now = Instant::now();
         let list = interfaces();
         out.status(format!("Network: {} adapter(s) up, from the interface counters.", list.len()));
+        let mut active: HashSet<u64> = HashSet::with_capacity(list.len());
         for (n, i) in list.iter().enumerate() {
+            active.insert(i.luid);
+            self.declared.insert(i.luid);
             let dev = format!("net-{:x}", i.luid);
             let detail = match i.link_mbps {
                 Some(mbps) if mbps >= 1000.0 => format!("{} · {:.1} Gbps", i.description, mbps / 1000.0),
@@ -136,6 +140,15 @@ impl Source for Network {
             out.put(&SensorInfo::new(&dev, "rate/up", Group::Throughput, "Upload Rate", "KB/s", 1), up);
             out.put(&SensorInfo::new(&dev, "total/down", Group::Data, "Downloaded (session)", "MB", 1), total_down);
             out.put(&SensorInfo::new(&dev, "total/up", Group::Data, "Uploaded (session)", "MB", 1), total_up);
+        }
+        // Clear current rates on previously-seen adapters that went down so they do not stay
+        // frozen at their last active throughput.
+        for &luid in &self.declared {
+            if !active.contains(&luid) {
+                let dev = format!("net-{luid:x}");
+                out.value(format!("{dev}/rate/down"), f64::NAN);
+                out.value(format!("{dev}/rate/up"), f64::NAN);
+            }
         }
     }
 }

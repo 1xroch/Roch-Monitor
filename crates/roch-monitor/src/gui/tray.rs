@@ -48,18 +48,19 @@ pub fn icon_digits(value: f64, unit: &str) -> String {
         return "-".into();
     }
     let a = value.abs();
-    let sign = if value < 0.0 { "-" } else { "" };
-    if a >= 10_000.0 {
-        format!("{sign}{:.0}k", a / 1000.0)
+    let body = if a >= 9950.0 {
+        format!("{:.0}k", a / 1000.0)
     } else if a >= 999.5 {
-        format!("{sign}{:.1}k", a / 1000.0)
-    } else if a < 10.0 && matches!(unit, "V" | "A") {
-        format!("{sign}{a:.2}")
-    } else if a < 10.0 && unit == "W" {
-        format!("{sign}{a:.1}")
+        format!("{:.1}k", a / 1000.0)
+    } else if a < 9.995 && matches!(unit, "V" | "A") {
+        format!("{a:.2}")
+    } else if a < 9.95 && unit == "W" {
+        format!("{a:.1}")
     } else {
-        format!("{sign}{a:.0}")
-    }
+        format!("{a:.0}")
+    };
+    let is_zero = body.bytes().all(|b| matches!(b, b'0' | b'.'));
+    if value < 0.0 && !is_zero { format!("-{body}") } else { body }
 }
 
 /// A 4 x 7 pixel font: one row per u8, the low four bits from the left.
@@ -315,6 +316,12 @@ mod tests {
         assert_eq!(icon_digits(1.308, "V"), "1.31");
         assert_eq!(icon_digits(-5.0, "°C"), "-5");
         assert_eq!(icon_digits(f64::NAN, "°C"), "-");
+        // Rounding boundaries stay compact and negative values rounding to zero drop the sign.
+        assert_eq!(icon_digits(9960.0, "MHz"), "10k");
+        assert_eq!(icon_digits(9.996, "V"), "10");
+        assert_eq!(icon_digits(9.96, "W"), "10");
+        assert_eq!(icon_digits(-0.001, "°C"), "0");
+        assert_eq!(icon_digits(-0.001, "V"), "0.00");
     }
 
     #[test]

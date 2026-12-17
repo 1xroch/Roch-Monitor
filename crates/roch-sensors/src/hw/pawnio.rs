@@ -166,11 +166,27 @@ mod imp {
             Ok(io)
         }
 
-        /// Call one of the module's functions; up to `out` values come back. `Err` is the Win32
-        /// error the module's NTSTATUS became.
-        pub fn execute(&self, name: &str, args: &[u64], out: usize) -> Result<Vec<u64>, u32> {
-            let input = execute_input(name, args);
-            let mut output = vec![0u64; out.max(1)];
+        /// Stack-buffered IOCTL call for small argument lists (eliminates heap allocations inside
+        /// ISA/SMBus/MSR critical sections). Returns the number of u64 values written to `out`.
+        fn execute_into(&self, name: &str, args: &[u64], out: &mut [u64]) -> Result<usize, u32> {
+            const MAX_STACK_ARGS: usize = 8;
+            let mut stack_in = [0u8; NAME_BYTES + 8 * MAX_STACK_ARGS];
+            let heap_in: Vec<u8>;
+            let input: &[u8] = if args.len() <= MAX_STACK_ARGS {
+                let bytes = name.as_bytes();
+                let n = bytes.len().min(NAME_BYTES - 1);
+                stack_in[..n].copy_from_slice(&bytes[..n]);
+                for (i, a) in args.iter().enumerate() {
+                    stack_in[NAME_BYTES + 8 * i..NAME_BYTES + 8 * i + 8].copy_from_slice(&a.to_le_bytes());
+                }
+                &stack_in[..NAME_BYTES + 8 * args.len()]
+            } else {
+                heap_in = execute_input(name, args);
+                &heap_in
+            };
+            let mut dummy = [0u64; 1];
+            let (out_ptr, out_bytes) =
+                if out.is_empty() { (dummy.as_mut_ptr(), 8u32) } else { (out.as_mut_ptr(), (out.len() * 8) as u32) };
             let mut returned = 0u32;
             // SAFETY: both buffers are ours and sized as passed.
             let ok = unsafe {
@@ -179,8 +195,8 @@ mod imp {
                     IOCTL_EXECUTE,
                     input.as_ptr().cast(),
                     input.len() as u32,
-                    output.as_mut_ptr().cast(),
-                    (output.len() * 8) as u32,
+                    out_ptr.cast(),
+                    out_bytes,
                     &mut returned,
                     std::ptr::null_mut(),
                 )
@@ -189,13 +205,22 @@ mod imp {
                 // SAFETY: no arguments.
                 return Err(unsafe { GetLastError() });
             }
-            output.truncate((returned as usize / 8).min(out));
+            Ok((returned as usize / 8).min(out.len()))
+        }
+
+        /// Call one of the module's functions; up to `out` values come back. `Err` is the Win32
+        /// error the module's NTSTATUS became.
+        pub fn execute(&self, name: &str, args: &[u64], out: usize) -> Result<Vec<u64>, u32> {
+            let mut output = vec![0u64; out];
+            let count = self.execute_into(name, args, &mut output)?;
+            output.truncate(count);
             Ok(output)
         }
 
-        /// One value back from a function that returns one.
+        /// One value back from a function that returns one, without heap allocation.
         fn value(&self, name: &str, args: &[u64]) -> Result<u64, u32> {
-            self.execute(name, args, 1)?.first().copied().ok_or(0)
+            let mut out = [0u64; 1];
+            if self.execute_into(name, args, &mut out)? >= 1 { Ok(out[0]) } else { Err(0) }
         }
 
         /// Read one MSR on the processor this thread is running on.
@@ -255,7 +280,7 @@ mod imp {
         }
 
         pub fn outb(&self, port: u16, value: u8) -> Option<()> {
-            self.io.execute(self.write, &[port as u64, value as u64], 0).ok().map(|_| ())
+            self.io.execute_into(self.write, &[port as u64, value as u64], &mut []).ok().map(|_| ())
         }
     }
 

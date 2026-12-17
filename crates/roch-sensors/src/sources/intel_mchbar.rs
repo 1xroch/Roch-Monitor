@@ -68,10 +68,12 @@ pub fn measured_bclk() -> Option<f64> {
 pub use crate::system::cpu_device;
 
 pub fn memory_device(sys: &SystemInfo) -> DeviceInfo {
+    let mut seen_parts: Vec<&str> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
     for m in &sys.smbios.memory {
         let p = m.part_number.trim();
-        if !p.is_empty() && !parts.iter().any(|x| x.starts_with(p)) {
+        if !p.is_empty() && !seen_parts.contains(&p) {
+            seen_parts.push(p);
             let n = sys.smbios.memory.iter().filter(|o| o.part_number.trim() == p).count();
             parts.push(if n > 1 { format!("{p} ×{n}") } else { p.to_owned() });
         }

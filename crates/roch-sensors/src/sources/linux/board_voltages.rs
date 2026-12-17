@@ -17,6 +17,7 @@ use super::{paths, text};
 
 pub const HELPER_ARG: &str = "--board-voltage-helper";
 pub const SOURCE_NAME: &str = "Board voltages";
+pub const DISMISSED_STATUS: &str = "Administrator authorization was dismissed.";
 const BOARD: &str = "Z890 AORUS TACHYON ICE";
 const VIEWER_ISA_LOCK: &str = ".rochviewer-Global_Access_ISABUS.HTP.Method.lock";
 const FRAME_SIZE: usize = RAILS.len() + 1;
@@ -209,6 +210,7 @@ impl Source for BoardVoltages {
     }
 
     fn poll(&mut self, out: &mut Batch) {
+        let mut latest_frame: Option<[u8; FRAME_SIZE]> = None;
         loop {
             match self.output.read(&mut self.frame[self.filled..]) {
                 Ok(0) => {
@@ -216,7 +218,7 @@ impl Source for BoardVoltages {
                         && let Ok(Some(exit)) = child.try_wait()
                     {
                         match exit.code() {
-                            Some(126) => self.status = "Administrator authorization was dismissed.",
+                            Some(126) => self.status = DISMISSED_STATUS,
                             Some(127) => {
                                 self.status = "Administrator authorization is unavailable. Run from a terminal with --board-voltages."
                             }
@@ -225,13 +227,16 @@ impl Source for BoardVoltages {
                             }
                             _ => {}
                         }
+                        self.child = None;
                     }
                     break;
                 }
                 Ok(read) => {
                     self.filled += read;
                     if self.filled == FRAME_SIZE {
-                        self.sample(out);
+                        // Drain all queued frames and emit only the latest one so intervals > 1 s
+                        // do not push multiple readings with identical timestamps.
+                        latest_frame = Some(self.frame);
                         self.filled = 0;
                     }
                 }
@@ -243,7 +248,15 @@ impl Source for BoardVoltages {
                 }
             }
         }
+        if let Some(frame) = latest_frame {
+            self.frame = frame;
+            self.sample(out);
+        }
         out.status(self.status);
+    }
+
+    fn is_finished(&self) -> bool {
+        self.child.is_none()
     }
 }
 
