@@ -55,7 +55,6 @@ fn nct668x_name(id: u16) -> Option<&'static str> {
     match id {
         0xD592 | 0xD591 => Some("NCT6687D"),
         0xC732 => Some("NCT6683D"),
-        0xD452 => Some("NCT6686D"),
         _ => None,
     }
 }
@@ -65,6 +64,8 @@ fn nct679x_name(id: u16) -> Option<&'static str> {
     // NCT6798D, which is where the name comes from.
     match id {
         0xD42B => Some("NCT6798D"),
+        // The low three bits are the revision; the MSI X299 PRO answers 0xD451.
+        0xD450..=0xD457 => Some("NCT6797D"),
         _ => None,
     }
 }
@@ -82,6 +83,8 @@ fn ite_name(id: u16) -> Option<(&'static str, f64)> {
 enum Family {
     Nct668x,
     Nct679x,
+    /// The NCT679x register file, wired by MSI rather than ASUS.
+    Nct6797d,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +230,7 @@ static NCT668X_Z790MPOWER_BOARD: ConfirmedOn =
 static NCT668X_AMD_BOARD: ConfirmedOn = ConfirmedOn { board: "MSI B850MPOWER", products: &["B850MPOWER"] };
 static NCT679X_INTEL_BOARD: ConfirmedOn =
     ConfirmedOn { board: "ASUS ROG MAXIMUS Z790 APEX", products: &["ROG MAXIMUS Z790 APEX"] };
+static NCT6797D_X299_BOARD: ConfirmedOn = ConfirmedOn { board: "MSI X299 PRO (MS-7B94)", products: &["MS-7B94"] };
 static ITE_INTEL_BOARD: ConfirmedOn =
     ConfirmedOn { board: "Gigabyte Z890 AORUS TACHYON ICE", products: &["Z890 AORUS TACHYON ICE"] };
 static ITE_AMD_BOARD: ConfirmedOn =
@@ -484,6 +488,7 @@ fn nuvoton_map(family: Family, vendor: Vendor, smbios: &Smbios) -> (Vec<Channel>
         }
         (Family::Nct668x, _) => (nct668x_intel(), &NCT668X_INTEL_BOARD),
         (Family::Nct679x, _) => (nct679x_intel(), &NCT679X_INTEL_BOARD),
+        (Family::Nct6797d, _) => (nct6797d_x299_pro(), &NCT6797D_X299_BOARD),
     }
 }
 
@@ -528,6 +533,35 @@ fn nct679x_intel() -> Vec<Channel> {
         ),
         noted(volt("volt/sa", "CPU SA", 0x48D, Decode::VoltByte(0.016), (0.60, 1.70)), "HWiNFO IVR VCCSA, exact"),
         noted(volt("volt/cpuaux", "CPU AUX", 0x48E, Decode::VoltByte(0.016), (0.80, 2.50)), "HWiNFO VCCIN_AUX, exact"),
+    ]
+}
+
+/// MSI X299 PRO (MS-7B94), NCT6797D at 0x4E, window 0x0A20. Each input matched on the same boot
+/// against CPU-Z 3.01, which names it on this board and prints the raw count beside it. VCCIN and
+/// +12V shared a count in that capture; VCCIN then moved (1.968-2.000 V) while +12V did not. The
+/// tachometer and duty registers are the chip's; only the CPU header is fitted here.
+fn nct6797d_x299_pro() -> Vec<Channel> {
+    vec![
+        noted(temp("temp/system", "System", 0x490, Decode::TempByte, (-20.0, 100.0)), "CPU-Z SYS, exact"),
+        noted(temp("temp/vrm", "VRM MOS", 0x491, Decode::TempByte, (-20.0, 125.0)), "CPU-Z MOS, exact"),
+        noted(temp("temp/pcie1", "PCIE_1", 0x492, Decode::TempByte, (-20.0, 120.0)), "CPU-Z PCIE_1, exact"),
+        noted(temp("temp/m2_1", "M2_1", 0x493, Decode::TempByte, (-20.0, 120.0)), "CPU-Z M2_1, exact"),
+        noted(temp("temp/m2_2", "M2_2", 0x494, Decode::TempByte, (-20.0, 120.0)), "CPU-Z M2_2, exact"),
+        noted(volt("volt/vccin", "VCCIN", 0x480, Decode::VoltByte(0.016), (1.5, 2.4)), "CPU-Z VCCIN, exact"),
+        noted(volt("volt/uncore", "CPU Uncore", 0x48D, Decode::VoltByte(0.008), (0.6, 1.7)), "CPU-Z Uncore, exact"),
+        noted(volt("volt/dram", "DRAM", 0x48C, Decode::VoltByte(0.016), (0.9, 2.1)), "CPU-Z DRAM, exact"),
+        noted(volt("volt/12v", "+12V", 0x484, Decode::VoltByte(0.096), (10.8, 13.2)), "CPU-Z +12V, exact"),
+        noted(volt("volt/5v", "+5V", 0x481, Decode::VoltByte(0.040), (4.5, 5.5)), "CPU-Z +5V, exact"),
+        noted(volt("volt/3v3", "+3.3V", 0x483, Decode::VoltByte(0.016), (3.0, 3.6)), "CPU-Z +3.3V, exact"),
+        noted(volt("volt/3vsb", "3VSB", 0x487, Decode::VoltByte(0.016), (3.0, 3.6)), "the chip's own input"),
+        noted(volt("volt/vbat", "VBAT", 0x488, Decode::VoltByte(0.016), (2.0, 3.6)), "the chip's own input"),
+        fan("fan/sys", "System Fan 1", 0x4C0),
+        fan("fan/cpu", "CPU Fan", 0x4C2),
+        fan("fan/aux0", "Fan 3", 0x4C4),
+        fan("fan/aux1", "Fan 4", 0x4C6),
+        fan("fan/aux2", "Fan 5", 0x4C8),
+        fan("fan/aux3", "Fan 6", 0x4CA),
+        duty("duty/cpu", "CPU Fan", 0x003, "fan/cpu"),
     ]
 }
 
@@ -726,8 +760,12 @@ impl SuperIo {
             answered = true;
             let chip = if let Some(name) = nct668x_name(id) {
                 NuvotonChip { family: Family::Nct668x, port: *port, id, name, base }
-            } else if let Some(name) = nct679x_name(id) {
-                NuvotonChip { family: Family::Nct679x, port: *port, id, name, base }
+            } else if let Some(name) =
+                // The one map for an NCT6797D is an X299 board's, whose rails no other platform has.
+                nct679x_name(id).filter(|&name| name != "NCT6797D" || sys.cpu.has_server_imc())
+            {
+                let family = if name == "NCT6797D" { Family::Nct6797d } else { Family::Nct679x };
+                NuvotonChip { family, port: *port, id, name, base }
             } else {
                 declined.push(format!("0x{id:04X} at 0x{port:02X}"));
                 continue;
@@ -839,7 +877,7 @@ impl SuperIo {
                             let _ = io.outb(chip.base + 4, 0xFF);
                             value
                         }
-                        Family::Nct679x => {
+                        Family::Nct679x | Family::Nct6797d => {
                             let bank = (address >> 8) as u8;
                             if last_bank != Some(bank) {
                                 io.outb(chip.base + 5, 0x4E)?;
@@ -986,6 +1024,8 @@ mod tests {
         assert_eq!(nct668x_name(0xD592), Some("NCT6687D"));
         assert_eq!(nct668x_name(0xD42B), None);
         assert_eq!(nct679x_name(0xD42B), Some("NCT6798D"));
+        assert_eq!(nct679x_name(0xD451), Some("NCT6797D"));
+        assert_eq!(nct668x_name(0xD451), None);
         assert_eq!(ite_name(0x8696).map(|c| c.0), Some("IT8696E"));
         assert_eq!(ite_name(0x8688), None);
     }

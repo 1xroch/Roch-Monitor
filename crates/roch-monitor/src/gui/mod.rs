@@ -161,6 +161,9 @@ pub fn run(args: &[String]) -> i32 {
             theme::install_fonts(&cc.egui_ctx, &a.font_family);
             theme::apply(&cc.egui_ctx, a, dark);
             cc.egui_ctx.set_zoom_factor(a.ui_scale);
+            if let Some(at) = settings.window_position.filter(|_| settings.remember_position) {
+                native::place_window(at);
+            }
             let mut app = app::MonitorApp::from_preboot(&cc.egui_ctx, sys, settings, options, preboot, dark, sys_dark);
             app.set_icon(icon);
             if let Some(page) = open_settings {

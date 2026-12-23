@@ -459,8 +459,11 @@ impl SettingsWindow {
         if cfg!(windows) {
             self.windows_options(ui, s, info);
         }
-        section(ui, "Size");
+        section(ui, "Size and place");
         hint(ui, "The window opens at the size it was closed at.");
+        if cfg!(windows) && ui.checkbox(&mut s.remember_position, "Open it where it was closed too").changed() {
+            s.window_position = None;
+        }
     }
 
     fn windows_options(&mut self, ui: &mut Ui, s: &mut Settings, info: &Context2) {

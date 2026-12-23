@@ -285,6 +285,15 @@ impl AmdBackend {
         Ok(self.context)
     }
 
+    /// Dedicated video memory in use, where this driver has the call.
+    fn vram_used_mb(&self, context: *mut c_void, adapter: i32) -> Option<f64> {
+        let read = self.api.as_ref()?.adapter_dedicated_vram_usage_get?;
+        let mut megabytes = 0i32;
+        // SAFETY: the context is live and the call writes one int.
+        let answered = unsafe { read(context, adapter, &mut megabytes) } == ADL_OK;
+        (answered && megabytes > 0).then_some(f64::from(megabytes))
+    }
+
     fn adapter(&self, gpu: usize) -> Result<i32> {
         self.adapter_index.get(gpu).copied().ok_or_else(|| missing_adapter(gpu))
     }
@@ -1020,9 +1029,17 @@ impl GpuBackend for AmdBackend {
         }
         let device_id = self.device_ids.get(gpu).copied().unwrap_or(0);
         AmdTelemetryMapper::normalize_bus_speed(&mut pm, device_id);
-        // Only ask ADLX for metrics that PMLog did not already provide (plus VRAM/shared memory).
-        let needed = AmdTelemetryMapper::adlx_needed_mask(&pm);
-        let adlx = self.adlx.read_needed(context, adapter, needed);
+        AmdTelemetryMapper::discard_false_throttling(&mut pm, device_id);
+        // Only ask ADLX for metrics that PMLog did not already provide (plus shared memory). It
+        // builds its whole set for any one of them: 130 ms in the driver on an RX 7900 XT, against
+        // 1.4 ms for everything PMLog has. VRAM in use has a call of its own.
+        let mut needed = AmdTelemetryMapper::adlx_needed_mask(&pm);
+        let vram = self.vram_used_mb(context, adapter);
+        if vram.is_some() {
+            needed &= !AdlxTelemetry::VRAM;
+        }
+        let mut adlx = self.adlx.read_needed(context, adapter, needed);
+        adlx.extend(vram.map(|megabytes| ("vram", megabytes)));
         let mut t = AmdTelemetryMapper::map(&pm, &adlx);
         t.limit_reason = match pm.get(&pm_log::THROTTLER_STATUS) {
             Some(&flags) => throttle_text(flags),

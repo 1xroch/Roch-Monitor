@@ -1,10 +1,18 @@
-# Roch Monitor 1.0.2
+# Roch Monitor 1.0.3
 
 [![CI](https://github.com/1xroch/Roch-Monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/1xroch/Roch-Monitor/actions/workflows/ci.yml)
 
 A read-only hardware monitor for Windows and Linux showing live **current, minimum, maximum, and average** readings for CPU, memory, motherboard, GPUs, drives, network, and WHEA errors in one fast Rust window.
 
 It combines **Roch Viewer**'s board/SMBus/MCHBAR sensor transports, **Roch GPU**'s native NVIDIA/AMD/Intel backends, and HWiNFO-style per-core temperatures, clocks, VIDs, and effective clocks. No settings are ever modified; MSRs are read-only.
+
+## What's new in 1.0.3
+
+- **Much lower idle CPU use with Radeon cards:** video memory comes from a faster driver call. On an RX 7900 XT with AMD's launch driver the window went from about 11 % of one core to under 1 %.
+- **Intel X299 (Core X):** package and DRAM power, the mesh clock, and the MSI X299 PRO's voltages, temperatures and fans.
+- **Opens where you closed it** (Windows), with a switch in Settings.
+- **Fixes:** Start with Windows hides the window in the tray again, a crash with AMD's December 2022 driver, a false thermal throttling reading on RX 7900 cards, and processor load rows that could swap names.
+
 
 ## What's new in 1.0.2
 
@@ -30,14 +38,14 @@ It combines **Roch Viewer**'s board/SMBus/MCHBAR sensor transports, **Roch GPU**
 | **Drives & Network** | NVMe/SATA temps, activity, read/write rates; adapter throughput & totals | NVMe/SATA hwmon temps, disk rates/activity; interface rates & totals |
 | **Hardware errors** | Windows WHEA events since boot | — |
 
-Missing hardware sensors stay hidden rather than showing fake zeros. Confirmed against HWiNFO on MSI PRO Z790-P WIFI DDR4 (14900KF), MSI Z790MPOWER (14600KF), and Gigabyte X870 AORUS TACHYON ICE (9850X3D).
+Missing hardware sensors stay hidden rather than showing fake zeros. Confirmed against HWiNFO on MSI PRO Z790-P WIFI DDR4 (14900KF), MSI Z790MPOWER (14600KF), and Gigabyte X870 AORUS TACHYON ICE (9850X3D). On MSI X299 PRO (i9-10900X) the board, clocks and package power were confirmed against CPU-Z; DIMM temperatures are not read there, as the modules are on the processor's own SMBus.
 
 ## Usage
 
 - **Graphs:** click any sensor to graph it; **Ctrl+click** to overlay sensors sharing a unit.
 - **Navigation:** click a device heading or `+N` row to fold/expand; right-click a sensor to hide, reset stats, copy, or pin to the Windows tray; **Ctrl+F** searches; **Ctrl+R** resets stats.
 - **Logging & reports:** **Log CSV** writes HWiNFO-style logs to `Documents\Roch Monitor` (`~/Documents/Roch Monitor` on Linux); **Save report** exports the current table; **Sources** shows active backends and poll timing.
-- **Settings (⚙):** themes, color schemes, custom light/dark colors, installed fonts, layout/scale, always-on-top, opacity, poll interval (250 ms–10 s), tray value icons, and Windows sign-in autostart. Saved in `%APPDATA%\RochMonitor\settings.json` (`~/.config/RochMonitor` on Linux).
+- **Settings (⚙):** themes, color schemes, custom light/dark colors, installed fonts, layout/scale, always-on-top, opacity, opening where it was closed, poll interval (250 ms–10 s), tray value icons, and Windows sign-in autostart. Saved in `%APPDATA%\RochMonitor\settings.json` (`~/.config/RochMonitor` on Linux).
 
 ### Command line
 

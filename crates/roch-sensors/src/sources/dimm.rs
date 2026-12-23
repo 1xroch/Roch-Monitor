@@ -162,6 +162,15 @@ fn module_device(sys: &SystemInfo, slot: usize, detail: String) -> DeviceInfo {
 
 impl Dimms {
     pub fn detect(sys: &SystemInfo, out: &mut Batch, measure_adc: bool, driver_choice: Driver) -> Option<Dimms> {
+        if sys.cpu.has_server_imc() {
+            // Something else can answer at a sensor's address on the chipset's bus: on the MSI X299 PRO
+            // 0x1F did, and read as a module at 0.8 °C.
+            out.status(format!(
+                "DIMM sensors: not read on {}; its modules are on the processor's own SMBus, not the chipset's.",
+                sys.cpu_name()
+            ));
+            return None;
+        }
         let platform = match sys.vendor() {
             Vendor::Intel => Platform::IntelPch,
             // AM5 only: Roch Viewer's FCH path was written and validated there.

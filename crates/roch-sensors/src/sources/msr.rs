@@ -40,6 +40,9 @@ const MSR_PLATFORM_INFO: u32 = 0xCE;
 const IA32_APERF: u32 = 0xE8;
 const MSR_RAPL_POWER_UNIT: u32 = 0x606;
 const MSR_PKG_POWER_LIMIT: u32 = 0x610;
+const MSR_PKG_ENERGY_STATUS: u32 = 0x611;
+const MSR_DRAM_ENERGY_STATUS: u32 = 0x619;
+const MSR_UNCORE_PERF_STATUS: u32 = 0x621;
 const AMD_APERF_RO: u32 = 0xC000_00E8;
 const AMD_PWR_UNIT: u32 = 0xC001_0299;
 const AMD_CORE_ENERGY: u32 = 0xC001_029A;
@@ -117,6 +120,19 @@ pub fn energy_watts(previous: u32, current: u32, seconds: f64, esu: u32) -> Opti
     let joules = current.wrapping_sub(previous) as f64 / (1u64 << esu.min(31)) as f64;
     let w = joules / seconds;
     (0.0..=500.0).contains(&w).then_some(w)
+}
+
+/// Watts from a package-domain energy counter and `MSR_RAPL_POWER_UNIT`, whose bits 12:8 are the
+/// energy unit. DRAM is decoded with the same unit: Linux takes a fixed 15.3 µJ for it on the
+/// Skylake servers, which on an i9-10900X put eight idle dual-rank modules at 2.4 W, under what
+/// their 128 chips draw in standby; this unit gives 9.8 W, and is the one CPU-Z uses there.
+pub fn package_watts(previous: u32, current: u32, seconds: f64, unit_raw: u64) -> Option<f64> {
+    if seconds <= 0.0 {
+        return None;
+    }
+    let joules = current.wrapping_sub(previous) as f64 / (1u64 << (unit_raw >> 8 & 0x1F)) as f64;
+    let watts = joules / seconds;
+    (0.0..=1000.0).contains(&watts).then_some(watts)
 }
 
 /// The bus clock: measured, else nominal, else TSC / base ratio.
@@ -212,6 +228,9 @@ pub struct CpuMsr {
     last_aperf: Vec<Option<(u64, Instant)>>,
     last_energy: Vec<Option<(u32, Instant)>>,
     last_tsc: (u64, Instant),
+    /// Package and DRAM energy and the mesh ratio, where MCHBAR is not there to give them.
+    server_imc: bool,
+    last_package: [Option<(u32, Instant)>; 2],
     tsc_bus: f64,
     device: DeviceInfo,
     status: String,
@@ -306,6 +325,8 @@ impl CpuMsr {
             cores,
             threads,
             last_tsc: (tsc(), Instant::now()),
+            server_imc: vendor == Vendor::Intel && sys.cpu.has_server_imc(),
+            last_package: [None; 2],
             tsc_bus: f64::NAN,
             device: cpu_device(sys),
             status,
@@ -382,6 +403,8 @@ impl Source for CpuMsr {
         let (mut core_flags, mut core_read) = (0u64, false);
         let mut package: Option<u64> = None;
         let mut pkg_power_limit: Option<u64> = None;
+        let mut package_power = [f64::NAN; 2];
+        let mut mesh = f64::NAN;
         // Only for the sweep: each pinned read then runs as soon as its core can take it.
         let raised = raise_priority();
         for (i, t) in self.threads.iter().enumerate() {
@@ -415,6 +438,24 @@ impl Source for CpuMsr {
                 }
                 if pkg_power_limit.is_none() && self.intel_rapl_unit.is_some() {
                     pkg_power_limit = self.io.read_msr(MSR_PKG_POWER_LIMIT);
+                }
+                if self.server_imc && c == 0 {
+                    if let Some(unit) = self.intel_rapl_unit {
+                        for (slot, msr) in [MSR_PKG_ENERGY_STATUS, MSR_DRAM_ENERGY_STATUS].into_iter().enumerate() {
+                            let Some(raw) = self.io.read_msr(msr) else { continue };
+                            let (energy, now) = (raw as u32, Instant::now());
+                            if let Some((last, at)) = self.last_package[slot].replace((energy, now)) {
+                                package_power[slot] =
+                                    package_watts(last, energy, now.duration_since(at).as_secs_f64(), unit)
+                                        .unwrap_or(f64::NAN);
+                            }
+                        }
+                    }
+                    if let Some(ratio) =
+                        self.io.read_msr(MSR_UNCORE_PERF_STATUS).map(|raw| raw & 0x7F).filter(|&r| r > 0)
+                    {
+                        mesh = ratio as f64 * bus;
+                    }
                 }
             } else if let Some(raw) = self.io.read_msr(AMD_CORE_ENERGY) {
                 let e = raw as u32;
@@ -478,6 +519,28 @@ impl Source for CpuMsr {
                     package.map_or(f64::NAN, |raw| (raw >> bit & 1) as f64),
                 );
             }
+            if self.server_imc {
+                for (slot, key, label, register) in [
+                    (0, "power/package", "CPU Package Power", "MSR_PKG_ENERGY_STATUS 0x611"),
+                    (
+                        1,
+                        "power/dram",
+                        "DRAM Power",
+                        "MSR_DRAM_ENERGY_STATUS 0x619 in the package's unit, inferred on one board (Linux takes a quarter of it)",
+                    ),
+                ] {
+                    out.put(
+                        &SensorInfo::new(CPU, key, Group::Power, label, "W", 1)
+                            .source(self.label(&format!("{register}, the energy counter's growth over time"))),
+                        package_power[slot],
+                    );
+                }
+                out.put(
+                    &SensorInfo::new(CPU, "clk/mesh", Group::Clocks, "Mesh/LLC Clock", "MHz", 0)
+                        .source(self.label("MSR 0x621 bits 6:0 × the bus clock")),
+                    mesh,
+                );
+            }
             if let (Some(limit_raw), Some(unit_raw)) = (pkg_power_limit, self.intel_rapl_unit) {
                 let (pl1, pl2) = decode_pkg_power_limits(limit_raw, unit_raw);
                 if let Some(w) = pl1 {
@@ -527,6 +590,14 @@ impl Source for CpuMsr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_and_dram_energy_use_the_unit_register() {
+        // An i9-10900X idle: units 0xA0E03 (1/2^14 J), 772,553 counts in 2.002 s.
+        assert!((package_watts(0x4E3F_69AC, 0x4E4B_3375, 2.002, 0xA0E03).unwrap() - 23.55).abs() < 0.01);
+        assert!((package_watts(u32::MAX, 16_383, 1.0, 0xA0E03).unwrap() - 1.0).abs() < 1e-9, "one wrap");
+        assert_eq!(package_watts(0, 1, 0.0, 0xA0E03), None);
+    }
 
     #[test]
     fn a_core_reading_is_tjmax_less_the_readout() {

@@ -81,6 +81,12 @@ impl CpuId {
         self.vendor() == Vendor::Intel && self.family == 6 && matches!(self.model, 0x97 | 0x9A | 0xB7 | 0xBA | 0xBF)
     }
 
+    /// Skylake-X and Cascade Lake-X (LGA 2066) and the Xeons they come from. No MCHBAR; package and
+    /// DRAM energy and the mesh ratio are in MSRs, and the DIMMs' SMBus is the processor's own.
+    pub fn has_server_imc(&self) -> bool {
+        self.vendor() == Vendor::Intel && self.family == 6 && self.model == 0x55
+    }
+
     /// Core Ultra 200S (Arrow Lake-S), whose memory-controller block moved by 0x10000. By model
     /// alone: this once also took any brand containing "CORE(TM) ULTRA", which never matched, since
     /// the brand is stored with its trademarks already stripped, and must not be made to. "Core

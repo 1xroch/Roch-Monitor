@@ -7,7 +7,7 @@ for the most part); run `cargo about` or `cargo license` to produce the full lis
 
 ## Roch GPU and Roch Viewer
 
-`crates/roch-core`, `roch-nvidia`, `roch-amd` and `roch-intel` are Roch GPU's, vendored unchanged
+`crates/roch-core`, `roch-nvidia`, `roch-amd` and `roch-intel` are Roch GPU's, vendored with changes
 (see `crates/VENDORED.md`), and carry Roch GPU's notices: the NVAPI layouts translated from
 NvAPIWrapper (Soroush Falahati, LGPL-3.0, conveyed under GPL-3.0 as LGPL-3.0 §2(b) permits), and
 independently written bindings to AMD's ADL/ADLX and Intel's IGCL, which load the vendors' own

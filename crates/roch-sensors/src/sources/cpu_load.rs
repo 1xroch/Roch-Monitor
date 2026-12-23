@@ -131,6 +131,17 @@ fn per_thread(rows: Vec<(String, f64)>) -> Vec<(String, f64)> {
     v
 }
 
+/// What a processor's row is keyed by: the processor itself, not its place in the list. A counter
+/// with no valid sample for one processor leaves it out, and keyed by place every later row then
+/// took the next processor's name and load for that tick.
+fn thread_key(instance: &str, position: usize) -> String {
+    match instance_order(instance) {
+        (0, number) if number != u32::MAX => number.to_string(),
+        (group, number) if group != u32::MAX && number != u32::MAX => format!("{group}-{number}"),
+        _ => format!("p{position}"),
+    }
+}
+
 fn total(rows: &[(String, f64)]) -> Option<f64> {
     rows.iter().find(|(n, _)| n == "_Total").map(|(_, v)| *v)
 }
@@ -190,7 +201,7 @@ impl Source for CpuLoad {
             for (i, (name, pct)) in threads.iter().enumerate() {
                 let info = SensorInfo::new(
                     CPU,
-                    format!("clk/thread{i}"),
+                    format!("clk/thread{}", thread_key(name, i)),
                     Group::Clocks,
                     format!("{} Clock", self.label(name, i)),
                     "MHz",
@@ -214,7 +225,7 @@ impl Source for CpuLoad {
             for (i, (name, pct)) in per_thread(utility).iter().enumerate() {
                 let info = SensorInfo::new(
                     CPU,
-                    format!("clk/eff{i}"),
+                    format!("clk/eff{}", thread_key(name, i)),
                     Group::Clocks,
                     format!("{} Effective Clock", self.label(name, i)),
                     "MHz",
@@ -234,7 +245,7 @@ impl Source for CpuLoad {
         for (i, (name, pct)) in per.iter().enumerate() {
             let info = SensorInfo::new(
                 CPU,
-                format!("load/thread{i}"),
+                format!("load/thread{}", thread_key(name, i)),
                 Group::Load,
                 format!("{} Usage", self.label(name, i)),
                 "%",
@@ -263,6 +274,17 @@ mod tests {
         assert_eq!(total(&rows), Some(5.0));
         let t = per_thread(rows);
         assert_eq!(t.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["0,2", "0,10"]);
+    }
+
+    #[test]
+    fn a_processor_missing_for_a_tick_does_not_rename_the_ones_after_it() {
+        let keys = |names: &[&str]| -> Vec<String> {
+            let rows = names.iter().map(|n| (n.to_string(), 1.0)).collect();
+            per_thread(rows).iter().enumerate().map(|(i, (name, _))| thread_key(name, i)).collect()
+        };
+        assert_eq!(keys(&["0,15", "0,16", "0,17"]), ["15", "16", "17"]);
+        assert_eq!(keys(&["0,15", "0,17"]), ["15", "17"]);
+        assert_eq!(keys(&["1,3"]), ["1-3"], "a second processor group keeps its own keys");
     }
 
     #[test]

@@ -142,6 +142,8 @@ pub struct MonitorApp {
     cached_clear_color: [f32; 4],
     cached_graphs: Option<GraphCache>,
     startup_trimmed: bool,
+    /// Where the window was on the last frame; a change is what makes its position worth reading.
+    last_outer: Option<egui::Rect>,
     started_at: Instant,
     driver_probe: Option<DriverProbe>,
 }
@@ -359,6 +361,7 @@ impl MonitorApp {
             cached_clear_color,
             cached_graphs: None,
             startup_trimmed: false,
+            last_outer: None,
             started_at: Instant::now(),
             driver_probe,
         }
@@ -1693,6 +1696,15 @@ impl eframe::App for MonitorApp {
             if w.is_finite() && h.is_finite() && w >= 200.0 && h >= 200.0 {
                 self.settings.window_size = Some([w, h]);
             }
+            let outer = ctx.input(|i| i.viewport().outer_rect);
+            let unsaved = self.settings.window_position.is_none();
+            if self.settings.remember_position && (outer != self.last_outer || unsaved) {
+                // Nothing is read until the window is shown, which is after the first frame.
+                if let Some(at) = super::native::window_position() {
+                    self.last_outer = outer;
+                    self.settings.window_position = Some(at);
+                }
+            }
         }
     }
 
@@ -1702,6 +1714,10 @@ impl eframe::App for MonitorApp {
         }
         if !self.first_frame_drawn {
             self.first_frame_drawn = true;
+            if self.start_hidden {
+                // eframe shows every window once its first frame is painted, one made invisible too.
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
             if self.tray_due {
                 ui.ctx().request_repaint();
             }

@@ -1,11 +1,14 @@
 # Vendored crates
 
-`roch-core`, `roch-nvidia`, `roch-amd`, `roch-intel` and `roch-amdgpu` are copied unchanged from
-Roch GPU, https://github.com/1xroch/Roch-GPU, at commit `fd4e1305a4972a6aee55c7560814d716a5d9d428`
-("Thermal limit holds under a voltage cap; per-card state and seeding"), the audit fixes after
-1.1.6. Each directory's git tree is identical to that commit's. No edits are carried on top of
-them: the earlier `roch-amd` PCIe changes and the older `GpuDevice` fields `roch-amdgpu` was
-adapted to are all in Roch GPU at that commit.
+`roch-core`, `roch-nvidia`, `roch-amd`, `roch-intel` and `roch-amdgpu` come from Roch GPU,
+https://github.com/1xroch/Roch-GPU, first copied at commit `fd4e1305a4972a6aee55c7560814d716a5d9d428`.
+They are no longer identical to it: both projects have changed them since, and not every Roch GPU change
+is here. `diff -r` against a Roch GPU checkout shows what differs.
+
+These edits to `roch-amd` were made in both at the same time: its ADLX reader checks where an interface's
+method table ends before calling into it (the RX 7900 launch driver crashed it), dedicated VRAM comes from
+ADL, ADLX's slow sample is kept for 10 seconds when only shared memory or the intake needs it, and an
+RX 7900's thermal throttling reads 0 while its hot spot is under 90 °C.
 
 They are copied rather than referenced so this repository builds on its own. Roch Monitor calls only
 their read paths: `GpuBackend::initialize`, `devices`, `capabilities`, `read_telemetry` and

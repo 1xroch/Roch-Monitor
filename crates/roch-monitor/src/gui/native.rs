@@ -115,6 +115,59 @@ pub fn apply_opacity(_opacity: f32) -> bool {
     true
 }
 
+/// The main window's top-left corner in screen pixels, while it is an ordinary visible window: a
+/// minimised or maximised one is not where the user put it.
+#[cfg(windows)]
+pub fn window_position() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible, IsZoomed};
+    let window = own_windows("Roch Monitor").into_iter().find(|&h| title_of(h) == "Roch Monitor")?;
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: queries on a window owned by this process, into our own RECT.
+    unsafe {
+        if IsWindowVisible(window) == 0 || IsIconic(window) != 0 || IsZoomed(window) != 0 {
+            return None;
+        }
+        (GetWindowRect(window, &mut rect) != 0).then_some((rect.left, rect.top))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn window_position() -> Option<(i32, i32)> {
+    None
+}
+
+/// Whether a window with its corner at `at`, in screen pixels, would have its title bar on a
+/// monitor. A position saved on one since unplugged must not open it out of reach.
+#[cfg(windows)]
+fn on_screen(at: (i32, i32)) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    let probe = POINT { x: at.0.saturating_add(40), y: at.1.saturating_add(10) };
+    // SAFETY: a pure query.
+    !unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) }.is_null()
+}
+
+/// Put the main window back at a saved corner, before it is first shown. In screen pixels, on the
+/// window itself: a position given in points is scaled by whichever monitor the window happens to be
+/// created on, which is not always the one it belongs on.
+#[cfg(windows)]
+pub fn place_window(at: (i32, i32)) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+    if !on_screen(at) {
+        return;
+    }
+    if let Some(window) = own_windows("Roch Monitor").into_iter().find(|&h| title_of(h) == "Roch Monitor") {
+        // SAFETY: moves a window owned by this process.
+        unsafe {
+            SetWindowPos(window, std::ptr::null_mut(), at.0, at.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn place_window(_at: (i32, i32)) {}
+
 /// Ask Windows to trim cold startup pages out of this process's working set once the window has
 /// settled or hidden to the tray. Zero impact on live polling or responsiveness.
 #[cfg(windows)]
@@ -145,4 +198,15 @@ pub fn reveal(path: &Path) {
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
     };
     let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::on_screen;
+
+    #[test]
+    fn a_position_on_no_monitor_is_not_restored() {
+        assert!(!on_screen((-200_000, -200_000)));
+        assert!(!on_screen((i32::MAX, i32::MAX)));
+    }
 }

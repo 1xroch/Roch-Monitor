@@ -27,6 +27,10 @@ pub struct Settings {
     pub pmic_adc: bool,
     pub log_directory: Option<String>,
     pub window_size: Option<[f32; 2]>,
+    /// Open the window where it was closed.
+    pub remember_position: bool,
+    /// The window's top-left corner, in screen pixels.
+    pub window_position: Option<(i32, i32)>,
     /// Sensor keys shown in the tray, each as its own icon with its value drawn in (HWiNFO's "Show
     /// in tray"), and listed in the Roch icon's tooltip.
     pub tray_sensors: Vec<String>,
@@ -55,6 +59,8 @@ impl Default for Settings {
             pmic_adc: true,
             log_directory: None,
             window_size: None,
+            remember_position: true,
+            window_position: None,
             tray_sensors: Vec::new(),
             tray_icons: true,
             minimize_to_tray: true,
@@ -142,6 +148,15 @@ mod tests {
         s.appearance.text_size = 15.0;
         let back = Settings::parse(&serde_json::to_string_pretty(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn the_window_position_is_kept_and_an_older_file_has_none() {
+        let old = Settings::parse(r#"{"window_size": [900.0, 700.0]}"#).unwrap();
+        assert!(old.remember_position);
+        assert_eq!(old.window_position, None);
+        let moved = Settings { window_position: Some((-1200, 40)), ..old };
+        assert_eq!(Settings::parse(&serde_json::to_string(&moved).unwrap()).unwrap(), moved);
     }
 
     #[test]
