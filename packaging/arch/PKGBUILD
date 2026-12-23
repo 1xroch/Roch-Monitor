@@ -4,7 +4,7 @@
 # It never runs `rochmonitor setup`: reading the board voltages without a password stays the user's step.
 
 pkgname=roch-monitor-bin
-pkgver=1.0.1
+pkgver=1.0.3
 pkgrel=1
 pkgdesc='Live hardware sensors in one window: CPU, memory, board, GPUs, drives and network'
 arch=(x86_64)
@@ -29,7 +29,7 @@ options=(!debug !strip)
 install=roch-monitor.install
 _dir="RochMonitor-$pkgver-linux-x86_64"
 source=("$_dir.tar.gz::$url/releases/download/v$pkgver/$_dir.tar.gz")
-sha256sums=('4e84eb023e9878e649646554b2f1c393c16dd8cb6ec53808cc56f8ce7faf4c70')
+sha256sums=('0f37174390e287e6439ad46bc1c72cd8483c31267191b796161f85177ab04e3d')
 
 package() {
   cd "$_dir"
