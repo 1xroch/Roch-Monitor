@@ -39,7 +39,9 @@ pub fn y_range(values: impl Iterator<Item = f32>) -> Option<(f32, f32)> {
 }
 
 /// Nearest reading to `target` within the visible window `[t0, ..]`, in O(log N) over sorted times.
-fn nearest_in_window(points: &[(f32, f32)], t0: f32, target: f32) -> Option<f32> {
+/// Between two readings there is always one; before the first or after the last, only as far as the
+/// readings there are apart, or `slack` seconds: further out nothing was measured.
+fn nearest_in_window(points: &[(f32, f32)], t0: f32, target: f32, slack: f32) -> Option<f32> {
     let start = points.partition_point(|&(pt, _)| pt < t0);
     let slice = &points[start..];
     if slice.is_empty() {
@@ -54,8 +56,20 @@ fn nearest_in_window(points: &[(f32, f32)], t0: f32, target: f32) -> Option<f32>
                 b
             }
         }
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
+        (Some(a), None) => {
+            let apart = idx.checked_sub(2).map_or(0.0, |i| a.0 - slice[i].0);
+            if target - a.0 > apart.max(slack) {
+                return None;
+            }
+            a
+        }
+        (None, Some(b)) => {
+            let apart = slice.get(1).map_or(0.0, |next| next.0 - b.0);
+            if b.0 - target > apart.max(slack) {
+                return None;
+            }
+            b
+        }
         (None, None) => return None,
     };
     Some(best.1)
@@ -213,8 +227,9 @@ fn chart(ui: &mut Ui, rect: Rect, members: &[&Series], now: f32, window: f32, p:
         painter.line_segment([pos2(at.x, plot.top()), pos2(at.x, plot.bottom())], Stroke::new(1.0, p.muted));
         let t = t0 + (at.x - plot.left()) / plot.width() * window;
         let mut lines = vec![ago(now - t)];
+        let slack = 6.0 / plot.width() * window;
         for s in members {
-            if let Some(v) = nearest_in_window(&s.points, t0, t) {
+            if let Some(v) = nearest_in_window(&s.points, t0, t, slack) {
                 lines.push(format!("{}: {}", s.label, format_value(v as f64, &s.unit, s.decimals)));
             }
         }
@@ -258,8 +273,22 @@ mod tests {
     #[test]
     fn hover_ignores_points_outside_the_visible_window() {
         let pts = [(10.0, 99.0), (50.0, 40.0), (60.0, 50.0)];
-        assert_eq!(nearest_in_window(&pts, 40.0, 42.0), Some(40.0));
-        assert_eq!(nearest_in_window(&pts, 40.0, 56.0), Some(50.0));
-        assert_eq!(nearest_in_window(&pts, 70.0, 75.0), None);
+        assert_eq!(nearest_in_window(&pts, 40.0, 42.0, 0.5), Some(40.0));
+        assert_eq!(nearest_in_window(&pts, 40.0, 56.0, 0.5), Some(50.0));
+        assert_eq!(nearest_in_window(&pts, 70.0, 75.0, 0.5), None);
+    }
+
+    #[test]
+    fn hover_says_nothing_where_nothing_was_measured() {
+        // Readings a second apart from 200 s in, on a five-minute graph that starts at 0.
+        let pts = [(200.0, 1.0), (201.0, 2.0), (202.0, 3.0)];
+        assert_eq!(nearest_in_window(&pts, 0.0, 50.0, 0.5), None);
+        assert_eq!(nearest_in_window(&pts, 0.0, 199.5, 0.5), Some(1.0));
+        // The newest reading stands until the next is due.
+        assert_eq!(nearest_in_window(&pts, 0.0, 202.9, 0.5), Some(3.0));
+        assert_eq!(nearest_in_window(&pts, 0.0, 210.0, 0.5), None);
+        // One reading alone answers for the few pixels its dot covers.
+        assert_eq!(nearest_in_window(&pts[..1], 0.0, 200.4, 0.5), Some(1.0));
+        assert_eq!(nearest_in_window(&pts[..1], 0.0, 203.0, 0.5), None);
     }
 }

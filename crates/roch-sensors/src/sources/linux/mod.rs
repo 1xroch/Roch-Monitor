@@ -44,6 +44,10 @@ pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
     sources
 }
 
+/// How soon a source whose figures are rates takes its second sample, so they do not wait out a whole
+/// interval of up to ten seconds. /proc/stat counts in 10 ms ticks: this keeps a load to 2 %.
+const WARMUP: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn text(path: impl AsRef<Path>) -> Option<String> {
     let value = fs::read_to_string(path).ok()?;
     let trimmed = value.trim();

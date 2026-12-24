@@ -103,11 +103,16 @@ fn is_font_file(path: &Path) -> bool {
     )
 }
 
-fn finish_families(regular: BTreeMap<String, PathBuf>, bold: BTreeMap<String, PathBuf>) -> Vec<Family> {
+/// `fixed` are the families the system itself says are fixed-pitch.
+fn finish_families(
+    regular: BTreeMap<String, PathBuf>,
+    bold: BTreeMap<String, PathBuf>,
+    fixed: &[String],
+) -> Vec<Family> {
     let mut families: Vec<Family> = regular
         .into_iter()
         .map(|(name, path)| Family {
-            monospace: MONOSPACE.iter().any(|m| m.eq_ignore_ascii_case(&name)),
+            monospace: MONOSPACE.iter().any(|m| m.eq_ignore_ascii_case(&name)) || fixed.contains(&name),
             bold: bold.get(&name).cloned(),
             regular: path,
             name,
@@ -145,17 +150,18 @@ pub fn families_from_entries(entries: &[(String, String)], fonts_dir: &Path) -> 
             _ => {}
         }
     }
-    finish_families(regular, bold)
+    finish_families(regular, bold, &[])
 }
 
-/// Group `fc-list --format=%{family[0]}\t%{style[0]}\t%{file}\n` output into families without
+/// Group `fc-list --format=%{family[0]}\t%{style[0]}\t%{file}\t%{spacing}\t%{lang}\n` output into families without
 /// stripping style words off family names like "Ubuntu Condensed" or "Roboto Medium".
 #[cfg(any(not(windows), test))]
 pub fn families_from_fc_list(output: &str) -> Vec<Family> {
     let mut regular: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut bold: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut fixed: Vec<String> = Vec::new();
     for line in output.lines() {
-        let mut columns = line.splitn(3, '\t');
+        let mut columns = line.split('\t');
         let (Some(family), Some(style), Some(path)) = (columns.next(), columns.next(), columns.next()) else {
             continue;
         };
@@ -163,6 +169,10 @@ pub fn families_from_fc_list(output: &str) -> Vec<Family> {
         let path = PathBuf::from(path);
         if family.is_empty() || !is_font_file(&path) {
             continue;
+        }
+        // 100 is fontconfig's FC_MONO. Emoji and symbol fonts are fixed-pitch as well, and no use for text.
+        if columns.next() == Some("100") && columns.next().is_some_and(|langs| langs.split('|').any(|l| l == "en")) {
+            fixed.push(family.to_owned());
         }
         match style.trim() {
             "" | "Book" | "Regular" | "Normal" | "Roman" => {
@@ -174,7 +184,7 @@ pub fn families_from_fc_list(output: &str) -> Vec<Family> {
             _ => {}
         }
     }
-    finish_families(regular, bold)
+    finish_families(regular, bold, &fixed)
 }
 
 #[cfg(windows)]
@@ -204,8 +214,9 @@ fn scan() -> Vec<Family> {
 
 #[cfg(not(windows))]
 fn scan() -> Vec<Family> {
-    let Ok(output) =
-        std::process::Command::new("fc-list").arg("--format=%{family[0]}\t%{style[0]}\t%{file}\n").output()
+    let Ok(output) = std::process::Command::new("fc-list")
+        .arg("--format=%{family[0]}\t%{style[0]}\t%{file}\t%{spacing}\t%{lang}\n")
+        .output()
     else {
         return Vec::new();
     };
@@ -263,12 +274,18 @@ Ubuntu Condensed\tBold\t/usr/share/fonts/Ubuntu-CB.ttf
 Roboto Medium\tRegular\t/usr/share/fonts/Roboto-Medium.ttf
 Liberation Mono\tRegular\t/usr/share/fonts/LiberationMono-Regular.ttf
 Liberation Mono\tBold\t/usr/share/fonts/LiberationMono-Bold.ttf
+Adwaita Mono\tRegular\t/usr/share/fonts/AdwaitaMono-Regular.ttf\t100\taa|en|fr
+Noto Color Emoji\tRegular\t/usr/share/fonts/NotoColorEmoji.ttf\t100\tund-zsye
 ";
         let families = families_from_fc_list(out);
         let names: Vec<&str> = families.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, vec!["Liberation Mono", "Roboto Medium", "Ubuntu Condensed"]);
-        assert!(families[0].monospace && families[0].bold.is_some());
-        assert!(families[2].bold.is_some());
+        assert_eq!(
+            names,
+            vec!["Adwaita Mono", "Liberation Mono", "Noto Color Emoji", "Roboto Medium", "Ubuntu Condensed"]
+        );
+        assert!(families[0].monospace && !families[2].monospace);
+        assert!(families[1].monospace && families[1].bold.is_some());
+        assert!(families[4].bold.is_some());
     }
 
     #[cfg(windows)]

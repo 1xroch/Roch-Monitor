@@ -16,6 +16,8 @@ pub struct CsvLogger {
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
     rows: Arc<AtomicU64>,
+    /// Why the log ended by itself: a full disk, a drive that went away.
+    failure: Arc<Mutex<Option<String>>>,
     path: PathBuf,
 }
 
@@ -55,7 +57,16 @@ impl CsvLogger {
     /// Start writing to `path`. `skip` are sensor keys left out (the ones hidden in the window).
     pub fn start(shared: Arc<Shared>, path: &Path, skip: &[String]) -> std::io::Result<CsvLogger> {
         create_parent_dir(path)?;
-        let mut out = BufWriter::new(File::create(path)?);
+        Self::start_into(File::create(path)?, shared, path, skip)
+    }
+
+    fn start_into(
+        file: impl Write + Send + 'static,
+        shared: Arc<Shared>,
+        path: &Path,
+        skip: &[String],
+    ) -> std::io::Result<CsvLogger> {
+        let mut out = BufWriter::new(file);
         let columns: Vec<(usize, u8)> = {
             let st = shared.lock();
             let mut header = vec!["Date".to_owned(), "Time".to_owned()];
@@ -86,8 +97,9 @@ impl CsvLogger {
         out.flush()?;
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let rows = Arc::new(AtomicU64::new(0));
+        let failure = Arc::new(Mutex::new(None));
         let thread = {
-            let (stop_signal, rows) = (stop_signal.clone(), rows.clone());
+            let (stop_signal, rows, failure) = (stop_signal.clone(), rows.clone(), failure.clone());
             std::thread::Builder::new().name("Roch Monitor: CSV log".into()).spawn(move || {
                 let mut next = Instant::now();
                 let mut line = String::with_capacity(columns.len() * 10 + 32);
@@ -110,7 +122,8 @@ impl CsvLogger {
                             }
                         }
                     }
-                    if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+                    if let Err(e) = writeln!(out, "{line}").and_then(|_| out.flush()) {
+                        *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
                         break;
                     }
                     rows.fetch_add(1, Ordering::Relaxed);
@@ -131,7 +144,7 @@ impl CsvLogger {
                 let _ = out.flush();
             })?
         };
-        Ok(CsvLogger { stop_signal, thread: Some(thread), rows, path: path.to_path_buf() })
+        Ok(CsvLogger { stop_signal, thread: Some(thread), rows, failure, path: path.to_path_buf() })
     }
 
     pub fn path(&self) -> &Path {
@@ -140,6 +153,11 @@ impl CsvLogger {
 
     pub fn rows(&self) -> u64 {
         self.rows.load(Ordering::Relaxed)
+    }
+
+    /// Set once a row could not be written; nothing more is.
+    pub fn failure(&self) -> Option<String> {
+        self.failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn stop(&mut self) {
@@ -180,6 +198,41 @@ mod tests {
         let woke = t0 + Duration::from_secs(3600);
         assert_eq!(next_row(t0, second, woke), woke);
         assert_eq!(next_row(woke, second, woke + Duration::from_millis(5)), woke + second);
+    }
+
+    /// A disk with room for so many writes.
+    struct Disk(usize);
+
+    impl Write for Disk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("no space left"));
+            }
+            self.0 -= 1;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_log_that_can_no_longer_be_written_says_so() {
+        let mut engine = roch_sensors::engine::Engine::start(Vec::new(), 250, 2);
+        let start = |room| CsvLogger::start_into(Disk(room), engine.shared().clone(), Path::new("full.csv"), &[]);
+        assert!(start(0).is_err(), "no room for the header");
+
+        // The header and one row fit; the second row does not.
+        let mut log = start(2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while log.failure().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(log.failure().as_deref(), Some("no space left"));
+        log.stop();
+        assert_eq!(log.rows(), 1);
+        engine.stop();
     }
 
     #[test]

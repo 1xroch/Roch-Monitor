@@ -197,7 +197,16 @@ pub fn reveal(path: &Path) {
     } else {
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
     };
-    let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+    if let Ok(mut opener) = std::process::Command::new("xdg-open").arg(folder).spawn() {
+        // Waited for, or it stays in the process list as a zombie until this window closes.
+        std::thread::spawn(move || opener.wait());
+    }
+}
+
+/// Whether winit opens its windows on Wayland, by the variables it goes by.
+#[cfg(not(windows))]
+pub fn on_wayland() -> bool {
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
 }
 
 #[cfg(all(test, windows))]

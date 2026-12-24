@@ -49,6 +49,9 @@ const NEAR_THERMAL_LIMIT_C: f64 = 20.0;
 /// the cap, because the reading is an average and the limit acts on short spikes too.
 const NEAR_POWER_LIMIT: f64 = 0.75;
 const BYTES_PER_MIB: f64 = (1024 * 1024) as f64;
+/// The highest voltage a rail in `gpu_metrics` is believed at. The SoC and memory rails of these cards
+/// run well under 1.5 V.
+const MAX_RAIL_MV: u16 = 2000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TempRole {
@@ -270,6 +273,19 @@ fn believable(value: f64, unit: &str) -> f64 {
     if out_of_range { f64::NAN } else { value }
 }
 
+/// A regulator temperature from `gpu_metrics`. A card dropping into or out of its idle state publishes
+/// samples with these fields at 0, which no regulator in a room is at: an idle RX 7900 XT beside 32 °C
+/// readings did, and one such sample stays in the minimum and the average until they are reset.
+fn regulator_c(value: Option<u16>) -> Option<f64> {
+    value.filter(|&v| v > 0).map(f64::from)
+}
+
+/// A rail voltage from `gpu_metrics`, for the same reason: the same samples carried 0 mV and 3198 mV
+/// for a SoC rail that idles at 700.
+fn rail_mv(value: Option<u16>) -> Option<f64> {
+    value.filter(|v| (1..=MAX_RAIL_MV).contains(v)).map(f64::from)
+}
+
 /// The window a memory clock limit may be set in: the driver's, without the part under the card's stock
 /// clock. See `set_memory_offset`.
 fn memory_window(driver: Range, stock: i32) -> Range {
@@ -314,10 +330,21 @@ fn pcie_link(device: &Path) -> (i32, i32) {
     (generation, width)
 }
 
-/// "samsung" → "Samsung". The driver prints the vendor in lower case.
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+/// Normalize sysfs `mem_info_vram_vendor` strings to match Roch Viewer and NVAPI naming.
+fn format_memory_vendor(text: &str) -> String {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "unknown" => String::new(),
+        "samsung" => "Samsung".into(),
+        "hynix" | "sk hynix" => "SK hynix".into(),
+        "micron" => "Micron".into(),
+        "elpida" => "Elpida".into(),
+        "qimonda" => "Qimonda".into(),
+        _ => {
+            let trimmed = text.trim();
+            let mut chars = trimmed.chars();
+            chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+        }
+    }
 }
 
 impl AmdgpuBackend {
@@ -752,7 +779,9 @@ impl GpuBackend for AmdgpuBackend {
         let metrics = card.read_metrics().unwrap_or_default();
         let (generation, lanes) = pcie_link(&card.dir);
         GpuGraphicsInfo {
-            memory_vendor: read_text(&card.attr("mem_info_vram_vendor")).map(|v| capitalized(&v)).unwrap_or_default(),
+            memory_vendor: read_text(&card.attr("mem_info_vram_vendor"))
+                .map(|v| format_memory_vendor(&v))
+                .unwrap_or_default(),
             tdp: GpuIdentity::watts_text(card.hw_scaled("power1_cap_default", 1e6)),
             bus_interface: GpuIdentity::pcie_bus_interface(
                 generation,
@@ -896,11 +925,31 @@ impl GpuBackend for AmdgpuBackend {
         }
         let card = &mut self.cards[gpu];
 
+        // `gpu_metrics` always has the firmware send a fresh sample, some 650 µs on an RX 7900 XT, and
+        // the driver answers every other sensor from that same sample for the next millisecond or two.
+        // So it goes first and the sensors follow at once, with what the driver knows without asking
+        // left for last. In any other order they cost several transfers, and are not of one moment.
+        let metrics = card.read_metrics();
+
         let (mut edge, mut junction, mut memory, mut junction_limit) = (nan, nan, nan, nan);
         // No limit readable means no way to judge, and then the firmware's word stands.
         let (mut near_a_limit, mut limits_known, mut saw_edge) = (false, false, false);
-        for s in card.ensure_temp_sensors() {
-            let value = read_i64(&s.input).map_or(nan, |v| v as f64 / 1000.0);
+        let temperatures: Vec<f64> =
+            card.ensure_temp_sensors().iter().map(|s| read_i64(&s.input).map_or(nan, |v| v as f64 / 1000.0)).collect();
+        let core_clock = card.hw_scaled("freq1_input", 1e6);
+        let memory_clock = card.hw_scaled("freq2_input", 1e6);
+        let voltage = card.hw_scaled("in0_input", 1.0);
+        let watts = card.read_power_watts();
+        let duty = card.hw_scaled("pwm1", 255.0 / 100.0);
+        let rpm = card.hw_scaled("fan1_input", 1.0);
+        let gpu_load = read_i64(&card.attr("gpu_busy_percent"));
+        let memory_load = read_i64(&card.attr("mem_busy_percent"));
+        let dpm_clock = |file: &str| read_text(&card.attr(file)).and_then(|t| od::current_level_mhz(&t));
+        let fabric_clock = dpm_clock("pp_dpm_fclk");
+        let soc_clock = metrics.as_ref().and_then(|m| m.soc_clock_mhz).map(f64::from);
+        let soc_clock = soc_clock.or_else(|| dpm_clock("pp_dpm_socclk").map(f64::from));
+
+        for (s, &value) in card.ensure_temp_sensors().iter().zip(&temperatures) {
             let limit = read_i64(&s.crit).map_or(nan, |v| v as f64 / 1000.0);
             let has_limit = value.is_finite() && limit.is_finite();
             limits_known |= has_limit;
@@ -924,18 +973,13 @@ impl GpuBackend for AmdgpuBackend {
         let junction = believable(junction, "°C");
         let junction_limit = believable(junction_limit, "°C");
 
-        let watts = card.read_power_watts();
         let cap_watts = card.hw_scaled("power1_cap", 1e6);
         let default_watts = card.power_default_uw().map_or(nan, |v| v as f64 / 1e6);
-        let duty = card.hw_scaled("pwm1", 255.0 / 100.0);
-        let rpm = card.hw_scaled("fan1_input", 1.0);
         let vram_used = read_i64(&card.attr("mem_info_vram_used"));
         let gtt_used = read_i64(&card.attr("mem_info_gtt_used"));
         let vram_usage = vram_used.zip(card.vram_total_bytes()).map(|(used, cap)| 100.0 * used as f64 / cap as f64);
         let gtt_usage = gtt_used.zip(card.gtt_total_bytes()).map(|(used, cap)| 100.0 * used as f64 / cap as f64);
-        let dpm_clock = |file: &str| read_text(&card.attr(file)).and_then(|t| od::current_level_mhz(&t));
 
-        let metrics = card.read_metrics();
         let has_metrics = metrics.is_some();
         let m = metrics.unwrap_or_default();
         let mut extra = Vec::new();
@@ -945,17 +989,17 @@ impl GpuBackend for AmdgpuBackend {
             }
         };
         let from = |v: Option<u16>| v.map(f64::from);
-        sensor("vr_gfx", "Core VRM", "°C", from(m.vr_gfx_c));
-        sensor("vr_mem", "Memory VRM", "°C", from(m.vr_mem_c));
-        sensor("vr_soc", "SoC VRM", "°C", from(m.vr_soc_c));
+        sensor("vr_gfx", "Core VRM", "°C", regulator_c(m.vr_gfx_c));
+        sensor("vr_mem", "Memory VRM", "°C", regulator_c(m.vr_mem_c));
+        sensor("vr_soc", "SoC VRM", "°C", regulator_c(m.vr_soc_c));
         sensor(
             "hotspot_headroom",
             "Hot spot headroom",
             "°C",
             (junction.is_finite() && junction_limit > 0.0).then(|| (junction_limit - junction).max(0.0)),
         );
-        sensor("v_soc", "SoC voltage", "mV", from(m.voltage_soc_mv));
-        sensor("v_mem", "Memory voltage", "mV", from(m.voltage_mem_mv));
+        sensor("v_soc", "SoC voltage", "mV", rail_mv(m.voltage_soc_mv));
+        sensor("v_mem", "Memory voltage", "mV", rail_mv(m.voltage_mem_mv));
         sensor("vclk0", "VCN clock 1", "MHz", from(m.vclk0_mhz));
         sensor("dclk0", "VCN decode clock 1", "MHz", from(m.dclk0_mhz));
         sensor("vclk1", "VCN clock 2", "MHz", from(m.vclk1_mhz));
@@ -969,23 +1013,19 @@ impl GpuBackend for AmdgpuBackend {
         sensor("gtt_usage", "Shared GPU memory occupancy", "%", gtt_usage);
 
         Ok(GpuTelemetry {
-            core_clock_mhz: believable(card.hw_scaled("freq1_input", 1e6), "MHz"),
-            memory_clock_mhz: believable(card.hw_scaled("freq2_input", 1e6) * f64::from(card.memory_scale), "MHz"),
-            fabric_clock_mhz: dpm_clock("pp_dpm_fclk").map_or(nan, f64::from),
-            soc_clock_mhz: m
-                .soc_clock_mhz
-                .map(f64::from)
-                .or_else(|| dpm_clock("pp_dpm_socclk").map(f64::from))
-                .unwrap_or(nan),
+            core_clock_mhz: believable(core_clock, "MHz"),
+            memory_clock_mhz: believable(memory_clock * f64::from(card.memory_scale), "MHz"),
+            fabric_clock_mhz: fabric_clock.map_or(nan, f64::from),
+            soc_clock_mhz: soc_clock.unwrap_or(nan),
             temperature_c: believable(edge, "°C"),
             hot_spot_c: junction,
             memory_temperature_c: believable(memory, "°C"),
-            voltage_mv: believable(card.hw_scaled("in0_input", 1.0), "mV"),
+            voltage_mv: believable(voltage, "mV"),
             power_watts: believable(watts, "W"),
             // Against the default cap, so it reads as the % of TDP the column is named for.
             power_percent: if default_watts > 0.0 { believable(watts, "W") / default_watts * 100.0 } else { nan },
-            gpu_load_percent: read_i64(&card.attr("gpu_busy_percent")).map_or(nan, |v| believable(v as f64, "%")),
-            memory_load_percent: read_i64(&card.attr("mem_busy_percent")).map_or(nan, |v| believable(v as f64, "%")),
+            gpu_load_percent: gpu_load.map_or(nan, |v| believable(v as f64, "%")),
+            memory_load_percent: memory_load.map_or(nan, |v| believable(v as f64, "%")),
             memory_used_mb: vram_used.map_or(nan, |b| b as f64 / BYTES_PER_MIB),
             fan_percent: believable(duty, "%"),
             fan_rpm: believable(rpm, "RPM"),

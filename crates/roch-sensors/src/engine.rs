@@ -437,6 +437,7 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
     let mut fast_batch = Batch::default();
     let mut next = Instant::now();
     let mut polls: u64 = 0;
+    let mut warm_until: Option<Instant> = None;
     while !shared.stopping() {
         let started = Instant::now();
         batch.clear();
@@ -473,14 +474,20 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
             && warmup < interval
         {
             let base = Instant::now();
-            let until = base + warmup;
-            sleep_until(shared, base, until, true);
-            next = Instant::now();
+            sleep_until(shared, base, base + warmup, true);
+            // The extra sample leaves the schedule where it was, in step with the other sources: moved
+            // to after it, this source would wake the window a second time every interval from then on.
+            // One tick is passed over when it would come sooner after the sample than this source needs.
+            warm_until = Some(Instant::now() + warmup);
             continue;
         }
-        let base = next;
+        let mut base = next;
         next += interval;
         let now = Instant::now();
+        if warm_until.take().is_some_and(|earliest| next < earliest) {
+            base = next;
+            next += interval;
+        }
         if next < now {
             // Overran: skip the ticks that were missed instead of firing them back to back.
             next = now + interval;
@@ -561,6 +568,41 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         engine.stop();
+    }
+
+    /// Notes when it was polled, and asks for an early second sample.
+    struct Warming(Arc<Mutex<Vec<Instant>>>);
+
+    impl Source for Warming {
+        fn name(&self) -> &str {
+            "warming"
+        }
+        fn poll(&mut self, _out: &mut Batch) {
+            self.0.lock().unwrap().push(Instant::now());
+        }
+        fn warmup_interval(&self) -> Option<Duration> {
+            Some(Duration::from_millis(500))
+        }
+    }
+
+    #[test]
+    fn a_warm_up_sample_does_not_move_the_schedule() {
+        let polled = Arc::new(Mutex::new(Vec::new()));
+        let times = polled.clone();
+        let mut engine = Engine::start(
+            vec![("warming".into(), Box::new(move |_: &mut Batch| Some(Box::new(Warming(times)) as Box<dyn Source>)))],
+            1100,
+            16,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while polled.lock().unwrap().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.stop();
+        let polled = polled.lock().unwrap();
+        let after = |i: usize| polled[i].duration_since(polled[0]).as_millis();
+        assert!((500..1000).contains(&after(1)), "the early sample came after {} ms", after(1));
+        assert!((1090..1500).contains(&after(2)), "the next tick came after {} ms, not on the schedule", after(2));
     }
 
     #[test]

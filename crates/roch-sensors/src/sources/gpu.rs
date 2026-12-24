@@ -193,7 +193,16 @@ impl Gpus {
             out.status(format!("Graphics: no supported GPU. Tried {}.", tried.join("; ")));
             return None;
         }
-        let names: Vec<String> = cards.iter().map(|c| c.device.name.clone()).collect();
+        // Two of the same card read "2× AMD Radeon RX 7900 XT", as in the window's summary.
+        let mut names: Vec<(&str, usize)> = Vec::new();
+        for card in &cards {
+            match names.iter_mut().find(|(name, _)| *name == card.device.name) {
+                Some((_, count)) => *count += 1,
+                None => names.push((&card.device.name, 1)),
+            }
+        }
+        let names: Vec<String> =
+            names.iter().map(|&(name, n)| if n > 1 { format!("{n}× {name}") } else { name.to_owned() }).collect();
         let status = format!("Graphics: {} via Roch GPU's backends.", names.join(", "));
         Some(Gpus { backends, cards, status })
     }
@@ -205,6 +214,12 @@ const DOMAIN_RUNNING_MHZ: f64 = 1.0;
 
 fn mhz(v: f64) -> f64 {
     if v.is_finite() && v > 0.0 { v } else { f64::NAN }
+}
+
+/// The core clock. amdgpu reads 0 while an idle card has its graphics core gated off, and that is what
+/// the core is doing; the Windows backends' 0 is a clock that did not read.
+fn core_mhz(v: f64) -> f64 {
+    if cfg!(target_os = "linux") && v == 0.0 { v } else { mhz(v) }
 }
 
 fn positive(v: f64) -> f64 {
@@ -260,7 +275,7 @@ fn put_card(out: &mut Batch, card: &mut Card, t: &GpuTelemetry, extra: &std::col
         out.put(&s("msvdd", Group::Voltages, "MSVDD (measured)", "mV", 1), t.msvdd_mv);
     }
 
-    out.put(&s("clk/core", Group::Clocks, "GPU Core", "MHz", 0), mhz(t.core_clock_mhz));
+    out.put(&s("clk/core", Group::Clocks, "GPU Core", "MHz", 0), core_mhz(t.core_clock_mhz));
     if let Some(v) = extra.get("coremeasured")
         && !card.caps.power_limit_is_offset
         && card.caps.voltage_style != VoltageControlStyle::Percent
@@ -435,6 +450,13 @@ mod tests {
         assert!(keys.contains(&"gpu0/fan1"));
         let board = b.values.iter().find(|(k, _)| k == "gpu0/power/board").unwrap().1;
         assert!(board.is_nan(), "0 W is the backend's 'unavailable'");
+    }
+
+    #[test]
+    fn an_idle_core_reads_zero_where_the_driver_says_so() {
+        assert_eq!(core_mhz(1500.0), 1500.0);
+        assert!(core_mhz(f64::NAN).is_nan());
+        assert_eq!(core_mhz(0.0) == 0.0, cfg!(target_os = "linux"));
     }
 
     #[test]

@@ -1036,7 +1036,10 @@ impl MonitorApp {
                 self.save_settings();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Clear graphs").clicked() {
+                let clear = ui.button("Clear graphs");
+                #[cfg(test)]
+                tests::record("clear-graphs", clear.rect);
+                if clear.clicked() {
                     self.settings.graphs.clear();
                     self.save_settings();
                 }
@@ -1230,6 +1233,15 @@ impl MonitorApp {
         }
     }
 
+    /// A log that can no longer be written has ended by itself: say so, rather than go on showing it.
+    fn check_log(&mut self) {
+        if let Some(error) = self.logger.as_ref().and_then(CsvLogger::failure)
+            && let Some(l) = self.logger.take()
+        {
+            self.say(format!("Logging stopped after {} rows in {}: {error}", l.rows(), l.path().display()));
+        }
+    }
+
     fn save_report(&mut self) {
         let text = {
             let st = self.engine.lock();
@@ -1269,7 +1281,12 @@ impl MonitorApp {
                 .resizable(true)
                 .default_size(self.settings.graph_height)
                 .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 14, right: 14, top: 8, bottom: 6 }))
-                .show(ui, |ui| self.graphs(ui, &p));
+                .show(ui, |ui| {
+                    // The panel is as high as what is in it, and keeps that height: with no chart to draw,
+                    // on the frame that clears them, it would come back as a strip.
+                    ui.set_min_height(ui.available_height());
+                    self.graphs(ui, &p);
+                });
             self.settings.graph_height = panel.response.rect.height();
         }
         egui::CentralPanel::default()
@@ -1282,6 +1299,12 @@ impl MonitorApp {
     /// The Settings window, when open. Its changes are live: the next frame draws with them.
     fn settings_window(&mut self, ctx: &Context) {
         if !self.settings_window.open {
+            return;
+        }
+        if self.persist && !self.first_frame_drawn {
+            // --settings: eframe shows the main window once this first frame is painted, over any that
+            // is there before it.
+            ctx.request_repaint();
             return;
         }
         let before = self.settings.clone();
@@ -1668,6 +1691,7 @@ fn style_scrollbar(ui: &mut Ui, p: &Palette) {
 impl eframe::App for MonitorApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_driver_probe();
+        self.check_log();
         self.keyboard(ctx);
         self.apply_appearance(ctx);
         self.tray_tick(ctx);
@@ -1686,7 +1710,9 @@ impl eframe::App for MonitorApp {
         }
         if !self.hidden
             && ctx.input(|i| i.viewport().minimized != Some(true))
-            && let Some(r) = ctx.input(|i| i.viewport().inner_rect)
+            // Wayland tells no window where it is, so there is no inner_rect there; the area drawn into
+            // is the same size.
+            && let Some(r) = ctx.input(|i| i.viewport().inner_rect.or(i.raw.screen_rect))
         {
             // In the window's own units, not egui's zoomed points, so a 150% scale does not shrink
             // the window it reopens at.
@@ -1899,6 +1925,21 @@ pub(crate) mod tests {
         let at = h.values_of("cpu/temp/max");
         h.click(at, Modifiers::NONE);
         assert_eq!(h.app.settings.graphs, vec!["board/fan/cpu"]);
+    }
+
+    #[test]
+    fn clearing_the_graphs_keeps_the_height_they_had() {
+        let mut h = Harness::new();
+        let at = h.values_of("cpu/temp/max");
+        h.click(at, Modifiers::NONE);
+        let height = h.app.settings.graph_height;
+        assert!(height > 150.0, "graphs opened {height} high");
+        h.click(rect_of("clear-graphs").unwrap().center(), Modifiers::NONE);
+        assert!(h.app.settings.graphs.is_empty());
+        assert_eq!(h.app.settings.graph_height, height, "saved as");
+        let at = h.values_of("cpu/temp/max");
+        h.click(at, Modifiers::NONE);
+        assert_eq!(h.app.settings.graph_height, height, "opened again at");
     }
 
     #[test]

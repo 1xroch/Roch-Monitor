@@ -15,6 +15,12 @@
 //! The trade: anything running as you can then start the helper silently and do what it allows,
 //! which is reading the board's Super I/O voltage inputs through the ISA ports (see
 //! `board_voltages`). It writes no setting.
+//!
+//! `rochmonitor setup --cpu-power` is separate, and needs no helper: the kernel publishes the
+//! processor's energy counter in a file only root can open, and this hands that one file to the
+//! person who ran it, now and at every boot. It is asked for by name because the kernel closed the
+//! file on purpose (CVE-2020-8694): how the power moves tells anything that can read it something
+//! about what other programs are computing.
 
 use std::ffi::CStr;
 use std::io::Write;
@@ -28,12 +34,30 @@ pub const INSTALLED: &str = "/usr/local/bin/rochmonitor";
 /// The polkit rule that lets its owner start the helper without a password.
 pub const RULE_FILE: &str = "/etc/polkit-1/rules.d/49-rochmonitor.rules";
 
+/// The udev rule that hands the energy counters to one user, at every boot.
+const POWER_RULE_FILE: &str = "/etc/udev/rules.d/60-rochmonitor-cpu-power.rules";
+const POWERCAP: &str = "/sys/class/powercap";
+
 const USAGE: &str = "\
-rochmonitor setup            stop asking for the password (run it with sudo)
-rochmonitor setup --status   say whether it is set up, and whether this build will use it
-rochmonitor setup --show     what setup would change, without changing it
-rochmonitor setup --undo     remove it (with sudo), so every launch asks again
+rochmonitor setup              stop asking for the password for the board voltages (run it with sudo)
+rochmonitor setup --cpu-power  let you read the processor's power, which the kernel keeps to root (with sudo)
+rochmonitor setup --status     say what is set up, and whether this build will use it
+rochmonitor setup --show       what setup would change, without changing it
+rochmonitor setup --undo       remove all of it (with sudo)
 ";
+
+/// The command that runs setup with `flags` from here. sudo searches its own short path, which leaves
+/// out ~/.local/bin and finds an older copy in /usr/local/bin first, so the program is named in full
+/// unless it is the one sudo would find.
+pub fn command(flags: &str) -> String {
+    let exe = exe_text();
+    let program = if exe == "/usr/bin/rochmonitor" && !Path::new(INSTALLED).exists() { "rochmonitor" } else { &exe };
+    if program.contains(' ') {
+        format!("sudo '{program}' setup{flags}")
+    } else {
+        format!("sudo {program} setup{flags}")
+    }
+}
 
 /// The program to hand `pkexec`: this one when nobody but root can change it (a package install),
 /// else the installed copy while it is this very build, else this executable, which brings the
@@ -84,6 +108,7 @@ fn installed_matches(exe: &Path) -> bool {
 pub fn run(arguments: &[String]) -> i32 {
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => install(),
+        ["--cpu-power"] => install_power(),
         ["--status"] => status(),
         ["--show"] => show(),
         ["--undo"] => undo(),
@@ -154,6 +179,74 @@ fn rule_text(user: &str, program: &str) -> String {
     )
 }
 
+/// `*:*:*` are the zones inside a package, whose energy this never reads.
+fn power_rule_text(user: &str) -> String {
+    format!(
+        "# Written by `rochmonitor setup --cpu-power`. Lets {user} read the processor's energy counters, which the\n\
+         # kernel keeps to root, so Roch Monitor can show the package power. Nothing can be written through them.\n\
+         # Delete this file, or run `sudo rochmonitor setup --undo`, to take that back.\n\
+         ACTION==\"add|change\", SUBSYSTEM==\"powercap\", KERNEL==\"*rapl*:*\", KERNEL!=\"*:*:*\", \
+         RUN+=\"/bin/sh -c '[ ! -f /sys%p/energy_uj ] || /bin/chown {user} /sys%p/energy_uj'\"\n"
+    )
+}
+
+/// Every package's energy counter under `root`.
+fn energy_counters(root: &Path) -> Vec<PathBuf> {
+    super::paths(root)
+        .into_iter()
+        .filter(|zone| {
+            zone.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.split_once(':'))
+                .is_some_and(|(kind, index)| kind.contains("rapl") && index.parse::<u32>().is_ok())
+        })
+        .map(|zone| zone.join("energy_uj"))
+        .filter(|counter| counter.is_file())
+        .collect()
+}
+
+fn uid_of(user: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(user).ok()?;
+    // SAFETY: getpwnam returns static storage or null; the number is copied out before anything else
+    // here could call it again.
+    unsafe {
+        let entry = libc::getpwnam(name.as_ptr());
+        (!entry.is_null()).then(|| (*entry).pw_uid)
+    }
+}
+
+fn install_power() -> i32 {
+    if !require_root(" --cpu-power") {
+        return 1;
+    }
+    let Some((user, uid)) =
+        invoking_user().filter(|u| plain_name(u)).and_then(|u| Some((uid_of(&u)?, u))).map(|(i, u)| (u, i))
+    else {
+        eprintln!("Could not tell who this is for: run it through sudo or pkexec rather than as root directly.");
+        return 1;
+    };
+    let counters = energy_counters(Path::new(POWERCAP));
+    if counters.is_empty() {
+        eprintln!("This kernel publishes no package energy counter under {POWERCAP}, so there is nothing to set up.");
+        return 1;
+    }
+    if let Err(error) = put(Path::new(POWER_RULE_FILE), power_rule_text(&user).as_bytes(), 0o644) {
+        eprintln!("Setup failed: {error}");
+        return 1;
+    }
+    // The rule covers the next boot; this covers now.
+    for counter in &counters {
+        if let Err(error) = std::os::unix::fs::chown(counter, Some(uid), None) {
+            eprintln!("{}: {error}", counter.display());
+            return 1;
+        }
+    }
+    println!("Wrote {POWER_RULE_FILE}: {user} can now read the processor's energy counters.");
+    println!("Anything running as {user} can read them too. Restart Roch Monitor to see the package power.");
+    println!("`sudo rochmonitor setup --undo` removes it.");
+    0
+}
+
 fn show() -> i32 {
     println!("Setup would:");
     match std::env::current_exe() {
@@ -164,6 +257,9 @@ fn show() -> i32 {
     }
     println!("  write {RULE_FILE}, letting you start that program as the helper ({HELPER_ARG}) without a password");
     println!("Anything running as you could then read the board voltages without asking; it writes no setting.");
+    println!("Setup --cpu-power would:");
+    println!("  write {POWER_RULE_FILE}, giving you the energy counters under {POWERCAP}, now and at every boot");
+    println!("Anything running as you could then read the processor's power; nothing can be written through it.");
     0
 }
 
@@ -354,7 +450,29 @@ fn install_files(user: &str) -> Result<(String, bool), String> {
     Ok((program, copied))
 }
 
+fn power_status() {
+    let counters = energy_counters(Path::new(POWERCAP));
+    let readable = counters.iter().any(|c| std::fs::File::open(c).is_ok());
+    println!(
+        "CPU power: {}",
+        if counters.is_empty() {
+            format!("this kernel publishes no package energy counter under {POWERCAP}.")
+        } else if readable && !crate::hw::is_elevated() {
+            "set up; you can read the energy counters.".to_owned()
+        } else if Path::new(POWER_RULE_FILE).exists() {
+            format!("set up: {POWER_RULE_FILE} is in place.")
+        } else {
+            format!("not set up; only root can read the energy counters. Run `{}`.", command(" --cpu-power"))
+        }
+    );
+}
+
 fn status() -> i32 {
+    power_status();
+    board_status()
+}
+
+fn board_status() -> i32 {
     let exe = std::env::current_exe().unwrap_or_default();
     let installed = Path::new(INSTALLED).exists();
     // The rules folder is readable only by root and polkit, so as yourself the rule cannot be seen.
@@ -400,7 +518,15 @@ fn undo() -> i32 {
         return 1;
     }
     let mut failed = false;
-    for path in [RULE_FILE, INSTALLED] {
+    if Path::new(POWER_RULE_FILE).exists() {
+        for counter in energy_counters(Path::new(POWERCAP)) {
+            if let Err(e) = std::os::unix::fs::chown(&counter, Some(0), None) {
+                eprintln!("{}: {e}", counter.display());
+                failed = true;
+            }
+        }
+    }
+    for path in [RULE_FILE, INSTALLED, POWER_RULE_FILE] {
         match std::fs::remove_file(path) {
             Ok(()) => println!("Removed {path}"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -424,6 +550,31 @@ mod tests {
         assert!(rule.contains("action.lookup(\"program\") == \"/usr/bin/rochmonitor\""));
         assert!(rule.contains("subject.user == \"local\" && subject.local && subject.active"));
         assert!(!rule.contains(".local/bin"));
+    }
+
+    #[test]
+    fn the_power_rule_gives_one_user_the_package_counters_only() {
+        let rule = power_rule_text("local");
+        let live: Vec<&str> = rule.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(live.len(), 1, "udev reads one rule a line:\n{rule}");
+        assert!(live[0].contains("SUBSYSTEM==\"powercap\"") && live[0].contains("KERNEL!=\"*:*:*\""));
+        assert!(live[0].contains("/bin/chown local /sys%p/energy_uj"));
+        assert!(!rule.contains("chmod"), "the file's mode stays the kernel's");
+    }
+
+    #[test]
+    fn the_counters_are_the_packages_not_the_zones_inside_them() {
+        let dir = std::env::temp_dir().join(format!("rochmonitor-powercap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for zone in ["intel-rapl", "intel-rapl:0", "intel-rapl:0:0", "intel-rapl-mmio:0", "dtpm:0"] {
+            std::fs::create_dir_all(dir.join(zone)).unwrap();
+            if zone != "intel-rapl" {
+                std::fs::write(dir.join(zone).join("energy_uj"), "1\n").unwrap();
+            }
+        }
+        let found: Vec<_> = energy_counters(&dir).iter().map(|p| p.strip_prefix(&dir).unwrap().to_owned()).collect();
+        assert_eq!(found, [Path::new("intel-rapl-mmio:0/energy_uj"), Path::new("intel-rapl:0/energy_uj")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

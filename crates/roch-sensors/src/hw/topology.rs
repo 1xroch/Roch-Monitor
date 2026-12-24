@@ -20,6 +20,10 @@ pub struct Topology {
     pub logical: Vec<Logical>,
     pub cores: usize,
     pub hybrid: bool,
+    /// Linux: each core's (package, kernel core ID), by the core number the labels use. The IDs have
+    /// gaps where a part has cores fused off, so a 10-core i9-10900X runs 0, 2, 3, 4, 9 to 14.
+    #[cfg(target_os = "linux")]
+    pub kernel_ids: Vec<(u32, u32)>,
 }
 
 impl Topology {
@@ -27,6 +31,11 @@ impl Topology {
     pub fn label(&self, group: u16, number: u8) -> Option<String> {
         let l = self.logical.iter().find(|l| l.group == group && l.number == number)?;
         let threads_on_core = self.logical.iter().filter(|o| o.core == l.core).count();
+        let core = self.core_label(l);
+        Some(if threads_on_core > 1 { format!("{core} T{}", l.thread) } else { core })
+    }
+
+    fn core_label(&self, l: &Logical) -> String {
         let kind = if !self.hybrid {
             "Core"
         } else if l.performance {
@@ -34,11 +43,19 @@ impl Topology {
         } else {
             "E-core"
         };
-        Some(if threads_on_core > 1 {
-            format!("{kind} {} T{}", l.core, l.thread)
-        } else {
-            format!("{kind} {}", l.core)
-        })
+        format!("{kind} {}", l.core)
+    }
+
+    /// The name the clock and load rows give the core the kernel knows by `id`, so its temperature
+    /// carries the same one. None when no core, or more than one (a package of several dies), has it.
+    #[cfg(target_os = "linux")]
+    pub fn kernel_core_label(&self, package: u32, id: u32) -> Option<String> {
+        let mut matches = self.kernel_ids.iter().enumerate().filter(|(_, ids)| **ids == (package, id));
+        let (core, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.logical.iter().find(|l| l.core == core).map(|l| self.core_label(l))
     }
 
     /// Build from (efficiency class, [(group, mask)]) per core, in the order Windows lists them.
@@ -67,7 +84,13 @@ impl Topology {
                 }
             }
         }
-        Topology { logical, cores: cores.len(), hybrid }
+        Topology {
+            logical,
+            cores: cores.len(),
+            hybrid,
+            #[cfg(target_os = "linux")]
+            kernel_ids: Vec::new(),
+        }
     }
 
     #[cfg(windows)]
@@ -126,7 +149,10 @@ impl Topology {
         use std::collections::BTreeMap;
         use std::fs;
 
-        let mut cores: BTreeMap<(u32, u32, u32), BTreeMap<u16, u64>> = BTreeMap::new();
+        // A hybrid part has one performance monitoring unit per kind of core, each listing its own.
+        let efficiency = fs::read_to_string("/sys/devices/cpu_atom/cpus").map(|s| cpu_list(&s)).unwrap_or_default();
+        // Keyed so the performance cores come first, as `from_cores` numbers them.
+        let mut cores: BTreeMap<(bool, u32, u32, u32), BTreeMap<u16, u64>> = BTreeMap::new();
         let entries = fs::read_dir("/sys/devices/system/cpu").into_iter().flatten().flatten();
         for entry in entries {
             let name = entry.file_name();
@@ -143,10 +169,13 @@ impl Topology {
             let die = read_id("die_id").unwrap_or(0);
             let core = read_id("core_id").unwrap_or(cpu);
             let Ok(group) = u16::try_from(cpu / 64) else { continue };
-            *cores.entry((package, die, core)).or_default().entry(group).or_default() |= 1 << (cpu % 64);
+            let key = (efficiency.contains(&cpu), package, die, core);
+            *cores.entry(key).or_default().entry(group).or_default() |= 1 << (cpu % 64);
         }
-        let cores: Vec<_> = cores.into_values().map(|groups| (0, groups.into_iter().collect())).collect();
-        Topology::from_cores(&cores)
+        let kernel_ids = cores.keys().map(|&(_, package, _, core)| (package, core)).collect();
+        let cores: Vec<_> =
+            cores.into_iter().map(|(key, groups)| (u8::from(!key.0), groups.into_iter().collect())).collect();
+        Topology { kernel_ids, ..Topology::from_cores(&cores) }
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -155,9 +184,47 @@ impl Topology {
     }
 }
 
+/// The kernel's CPU list format: "0-15" or "0,2-4".
+#[cfg(target_os = "linux")]
+fn cpu_list(text: &str) -> std::collections::BTreeSet<u32> {
+    text.trim()
+        .split(',')
+        .filter_map(|part| {
+            let (first, last) = part.split_once('-').unwrap_or((part, part));
+            Some(first.parse::<u32>().ok()?..=last.parse::<u32>().ok()?)
+        })
+        .flatten()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_core_has_one_name_whatever_the_kernel_numbers_it() {
+        // An i9-10900X: ten cores with IDs up to 14. The kernel calls the fifth "Core 9".
+        let ids = [0, 2, 3, 4, 9, 10, 11, 12, 13, 14];
+        let cores: Vec<_> = (0..10).map(|i| (1, vec![(0, 1u64 << i | 1 << (i + 10))])).collect();
+        let t = Topology { kernel_ids: ids.iter().map(|&id| (0, id)).collect(), ..Topology::from_cores(&cores) };
+        assert_eq!(t.kernel_core_label(0, 9).as_deref(), Some("Core 4"));
+        assert_eq!(t.label(0, 4).as_deref(), Some("Core 4 T0"));
+        assert_eq!(t.label(0, 14).as_deref(), Some("Core 4 T1"));
+        assert_eq!(t.kernel_core_label(0, 1), None, "a core this part does not have");
+        assert_eq!(t.kernel_core_label(1, 9), None, "another package");
+        // Two dies using the same IDs cannot be told apart by ID, so the kernel's name stands.
+        let twice = Topology { kernel_ids: vec![(0, 0), (0, 0)], ..Topology::from_cores(&cores[..2]) };
+        assert_eq!(twice.kernel_core_label(0, 0), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_lists_read_as_the_kernel_writes_them() {
+        assert_eq!(cpu_list("16-19\n").into_iter().collect::<Vec<_>>(), [16, 17, 18, 19]);
+        assert_eq!(cpu_list("0,2-3").into_iter().collect::<Vec<_>>(), [0, 2, 3]);
+        assert!(cpu_list("\n").is_empty());
+    }
 
     #[test]
     fn a_hybrid_part_names_p_and_e_cores() {

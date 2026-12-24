@@ -89,7 +89,9 @@ pub fn build(state: &State, v: &View) -> Vec<Row> {
             continue;
         };
         let device_hit = searching
-            && (contains_ci(&needle, &d.name) || contains_ci(&needle, d.kind.tag()) || contains_ci(&needle, &d.detail));
+            && (contains_ci(&needle, &d.name)
+                || contains_ci(&needle, &device_tag(d, gpu_rank))
+                || contains_ci(&needle, &d.detail));
         let mut body = Vec::new();
         let mut count = 0usize;
         for (group, list) in groups {

@@ -455,7 +455,16 @@ impl SettingsWindow {
     fn window(&mut self, ui: &mut Ui, s: &mut Settings, info: &Context2) {
         let a = &mut s.appearance;
         section(ui, "On screen");
-        ui.checkbox(&mut a.always_on_top, "Keep Roch Monitor above other programs");
+        #[cfg(windows)]
+        let can_stay_on_top = true;
+        #[cfg(not(windows))]
+        let can_stay_on_top = !super::native::on_wayland();
+        ui.add_enabled_ui(can_stay_on_top, |ui| {
+            ui.checkbox(&mut a.always_on_top, "Keep Roch Monitor above other programs");
+        });
+        if !can_stay_on_top {
+            hint(ui, "Wayland leaves this to the desktop: set it with a window rule or from the window's own menu.");
+        }
         if cfg!(windows) {
             self.windows_options(ui, s, info);
         }

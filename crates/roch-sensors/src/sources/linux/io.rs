@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::engine::{Batch, Source};
 use crate::model::{DeviceInfo, DeviceKind, Group, SensorInfo};
@@ -90,6 +90,10 @@ impl Source for Drives {
         }
         self.previous = current;
     }
+
+    fn warmup_interval(&self) -> Option<Duration> {
+        Some(super::WARMUP)
+    }
 }
 
 fn network_stats(line: &str) -> Option<(&str, [u64; 2])> {
@@ -160,6 +164,10 @@ impl Source for Network {
         }
         out.status(format!("{} interface(s) in /proc/net/dev.", current.len()));
         self.interfaces = current;
+    }
+
+    fn warmup_interval(&self) -> Option<Duration> {
+        Some(super::WARMUP)
     }
 }
 

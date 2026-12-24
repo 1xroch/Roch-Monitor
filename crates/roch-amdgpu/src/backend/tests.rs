@@ -616,6 +616,24 @@ fn telemetry_comes_from_hwmon_and_metrics() {
 }
 
 #[test]
+fn a_sample_taken_as_the_card_goes_idle_does_not_become_the_minimum() {
+    let (tree, device) = rdna3("idle-sample");
+    // What an idle RX 7900 XT publishes now and then: regulators at 0 °C, rails at 0 and 3198 mV.
+    let mut metrics = METRICS;
+    metrics[10..16].fill(0);
+    metrics[104..106].copy_from_slice(&3198u16.to_le_bytes());
+    metrics[108..110].fill(0);
+    fs::write(device.join("gpu_metrics"), metrics).unwrap();
+    let (mut b, _) = backend(&tree);
+    let t = b.read_telemetry(0).unwrap();
+    let found = |key: &str| t.supplemental_sensors.iter().any(|s| s.key == key);
+    for key in ["amdgpu:vr_gfx", "amdgpu:vr_mem", "amdgpu:vr_soc", "amdgpu:v_soc", "amdgpu:v_mem"] {
+        assert!(!found(key), "{key} is not a reading");
+    }
+    assert!(found("amdgpu:vclk0") && found("amdgpu:pcie_width"), "the rest of the sample stands");
+}
+
+#[test]
 fn a_thermal_bit_on_a_cold_card_is_not_reported_but_one_near_its_limit_is() {
     let (tree, device) = rdna3("thermal");
     let hw = device.join("hwmon/hwmon3");

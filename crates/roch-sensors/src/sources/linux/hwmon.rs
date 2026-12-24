@@ -10,6 +10,7 @@ use crate::system::{SystemInfo, cpu_device};
 use super::{io, number, paths, text};
 
 pub(super) struct Hwmon {
+    status: String,
     chips: Vec<Chip>,
 }
 
@@ -23,6 +24,9 @@ struct Reading {
     info: SensorInfo,
     path: PathBuf,
     channel: Channel,
+    /// An input of the board's sensor chip. One that has only ever read exactly zero is not wired
+    /// to anything, or not converted yet: the chip's battery input takes a second after loading.
+    board: bool,
     seen: bool,
 }
 
@@ -65,6 +69,46 @@ impl Channel {
         };
         valid.then_some(value)
     }
+}
+
+/// coretemp's own numbers for its package and cores, as the rest of the CPU rows name them: its
+/// "Core 9" is the kernel's ID for what the clocks and loads call Core 4. None leaves the label be.
+fn core_name(label: &str, package: Option<u32>, sys: &SystemInfo) -> Option<String> {
+    if let Some(id) = label.strip_prefix("Core ") {
+        return sys.topology.kernel_core_label(package?, id.parse().ok()?);
+    }
+    let only_package = sys.topology.kernel_ids.iter().all(|&(p, _)| Some(p) == package);
+    (label.starts_with("Package id ") && only_package).then(|| "CPU Package".to_owned())
+}
+
+/// What a board wires to an input of its sensor chip: the kernel's label or file for it, the name
+/// the board gives it, and the divider in front of it, which the kernel does not know.
+type Wiring = &'static [(&'static str, &'static str, f64)];
+
+/// MSI X299 PRO (MS-7B94), NCT6797D: the Windows build's map, matched there against CPU-Z. Its
+/// volts per count over the kernel's 8 or 16 mV give the dividers here.
+const X299_PRO: Wiring = &[
+    ("SYSTIN", "System", 1.0),
+    ("CPUTIN", "VRM MOS", 1.0),
+    ("AUXTIN0", "PCIE_1", 1.0),
+    ("AUXTIN1", "M2_1", 1.0),
+    ("AUXTIN2", "M2_2", 1.0),
+    ("in0", "VCCIN", 2.0),
+    ("in1", "+5V", 5.0),
+    ("in3", "+3.3V", 1.0),
+    ("in4", "+12V", 12.0),
+    ("in7", "3VSB", 1.0),
+    ("in8", "VBAT", 1.0),
+    ("in12", "DRAM", 2.0),
+    ("in13", "CPU Uncore", 1.0),
+    ("fan1", "System Fan 1", 1.0),
+    ("fan2", "CPU Fan", 1.0),
+    ("pwm2", "CPU Fan", 1.0),
+];
+
+/// The wiring of `product`'s `chip`, where it has been confirmed on that board.
+fn wiring(chip: &str, product: &str) -> Wiring {
+    if chip == "nct6797" && product.contains("MS-7B94") { X299_PRO } else { &[] }
 }
 
 fn settings_device(
@@ -124,6 +168,12 @@ fn settings_device(
     }
 }
 
+/// Nothing loads these by itself, so on most boards the fan, voltage and VRM readings are one command
+/// away and nothing says so.
+const NO_BOARD_DRIVER: &str = " No driver for the motherboard's sensor chip is loaded, so its fans, voltages and \
+     temperatures are missing: try `sudo modprobe nct6775` (most ASUS, ASRock and MSI boards) or `sudo modprobe it87` \
+     (most Gigabyte ones), then restart Roch Monitor.";
+
 impl Hwmon {
     pub(super) fn detect(sys: &SystemInfo, options: Options, out: &mut Batch) -> Option<Self> {
         let drives = if options.drives { io::drives() } else { Vec::new() };
@@ -137,15 +187,40 @@ impl Hwmon {
                 let device = settings_device(&name, &path, &id, sys, options, &drives)?;
                 let runtime_status = matches!(device.kind, DeviceKind::Drive | DeviceKind::Gpu)
                     .then(|| path.join("power/runtime_status"));
+                let package = (name == "coretemp")
+                    .then(|| text(entry.join("temp1_label"))?.strip_prefix("Package id ")?.parse::<u32>().ok())
+                    .flatten();
+                let board = device.kind == DeviceKind::Board;
+                let wiring = if board { wiring(&name, &sys.smbios.board_product) } else { &[] };
                 let mut readings: Vec<_> = paths(&entry)
                     .into_iter()
                     .filter_map(|path| {
                         let file = path.file_name()?.to_str()?;
-                        let (channel, base, index) = channel(file)?;
+                        let (mut channel, base, index) = channel(file)?;
                         let mut label = text(entry.join(format!("{base}_label")))
                             .unwrap_or_else(|| format!("{} {index}", channel.name));
                         if file.ends_with("_average") {
                             label.push_str(" Average");
+                        }
+                        let mut source = format!("{name} · {file}");
+                        if name == "coretemp"
+                            && let Some(ours) = core_name(&label, package, sys)
+                            && ours != label
+                        {
+                            source.push_str(&format!(" · \"{label}\" to the kernel"));
+                            label = ours;
+                        }
+                        if let Some(&(kernel, ours, divider)) =
+                            wiring.iter().find(|(kernel, ..)| *kernel == label || *kernel == base)
+                        {
+                            if kernel == label {
+                                source.push_str(&format!(" · \"{label}\" to the kernel"));
+                            }
+                            if divider != 1.0 {
+                                source.push_str(&format!(" × {divider}, the board's divider"));
+                            }
+                            label = ours.to_owned();
+                            channel.scale *= divider;
                         }
                         let info = SensorInfo::new(
                             &device.id,
@@ -155,8 +230,8 @@ impl Hwmon {
                             channel.unit,
                             channel.decimals,
                         )
-                        .source(format!("{name} · {file}"));
-                        Some((index.parse::<u32>().ok()?, Reading { info, path, channel, seen: false }))
+                        .source(source);
+                        Some((index.parse::<u32>().ok()?, Reading { info, path, channel, board, seen: false }))
                     })
                     .collect();
                 readings.sort_by_key(|(index, reading)| (reading.channel.group, *index));
@@ -168,7 +243,18 @@ impl Hwmon {
             out.status("Kernel sensors: no matching channels under /sys/class/hwmon.");
             return None;
         }
-        Some(Self { chips })
+        let board = chips.iter().any(|chip| {
+            chip.device.kind == DeviceKind::Board
+                && chip.readings.iter().any(|r| matches!(r.channel.group, Group::Fans | Group::Voltages))
+        });
+        let mut status = match chips.len() {
+            1 => "1 hwmon device.".to_owned(),
+            n => format!("{n} hwmon devices."),
+        };
+        if options.hardware && !board {
+            status.push_str(NO_BOARD_DRIVER);
+        }
+        Some(Self { chips, status })
     }
 }
 
@@ -178,7 +264,7 @@ impl Source for Hwmon {
     }
 
     fn poll(&mut self, out: &mut Batch) {
-        out.status(format!("{} hwmon device(s) with matching channels.", self.chips.len()));
+        out.status(self.status.as_str());
         for chip in &mut self.chips {
             let asleep = chip
                 .runtime_status
@@ -189,7 +275,7 @@ impl Source for Hwmon {
             for reading in &mut chip.readings {
                 let value =
                     if asleep { None } else { number(&reading.path).and_then(|raw| reading.channel.decode(raw)) };
-                reading.seen |= value.is_some();
+                reading.seen |= value.is_some_and(|value| value != 0.0 || !reading.unwired_at_zero());
                 if reading.seen {
                     out.put(&reading.info, value.unwrap_or(f64::NAN));
                     show_device = true;
@@ -202,9 +288,36 @@ impl Source for Hwmon {
     }
 }
 
+impl Reading {
+    fn unwired_at_zero(&self) -> bool {
+        self.board && matches!(self.channel.group, Group::Temperatures | Group::Voltages)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_x299_pro_names_its_rails_and_undoes_their_dividers() {
+        // The kernel's readings on the bench, against the board's own: a 12 V rail reads 0.992 V.
+        let map = wiring("nct6797", "X299 PRO (MS-7B94)");
+        for (input, millivolts, name, low, high) in [
+            ("in0", 1000, "VCCIN", 1.9, 2.1),
+            ("in1", 1008, "+5V", 4.9, 5.1),
+            ("in3", 3344, "+3.3V", 3.3, 3.4),
+            ("in4", 992, "+12V", 11.8, 12.0),
+            ("in12", 600, "DRAM", 1.19, 1.21),
+            ("in13", 1032, "CPU Uncore", 1.03, 1.04),
+        ] {
+            let &(_, label, divider) = map.iter().find(|(kernel, ..)| *kernel == input).unwrap();
+            assert_eq!(label, name);
+            let volts = f64::from(millivolts) / 1000.0 * divider;
+            assert!((low..=high).contains(&volts), "{name}: {volts}");
+        }
+        assert!(wiring("nct6797", "X299 TOMAHAWK (MS-7B05)").is_empty());
+        assert!(wiring("nct6798", "X299 PRO (MS-7B94)").is_empty());
+    }
 
     #[test]
     fn hwmon_channels_use_the_kernel_units_and_skip_controls() {

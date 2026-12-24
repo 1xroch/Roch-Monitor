@@ -62,9 +62,11 @@ Window options:
   --settings [PAGE]  open Settings at appearance, colours, text, layout, window or sensors
   --board-voltages   request board voltage readings at startup
 
-Stop asking for the password for the board voltages:
-  sudo rochmonitor setup    install a root-owned copy and a polkit rule
-  rochmonitor setup --status | --show,  sudo rochmonitor setup --undo
+Setup, run once:
+  sudo RochMonitor setup              stop asking for the password for the board voltages
+                                      (installs a root-owned copy and a polkit rule)
+  sudo RochMonitor setup --cpu-power  show CPU package power, which the kernel keeps to root
+  RochMonitor setup --status | --show,  sudo RochMonitor setup --undo
 
 Readings come from Linux kernel drivers via /proc and /sys.
 ";
@@ -86,6 +88,33 @@ fn log_path(args: &[String]) -> Result<Option<&str>, &'static str> {
         Some(path) if !path.is_empty() && !path.starts_with('-') => Ok(Some(path)),
         _ => Err("--log requires a file path (for example: --log sensors.csv)"),
     }
+}
+
+/// A whole number after `flag`: `Err` when what follows is not one.
+fn number(args: &[String], flag: &str, default: u64) -> Result<u64, String> {
+    if !args.iter().any(|a| a == flag) {
+        return Ok(default);
+    }
+    match value(args, flag) {
+        Some(v) => v.parse().map_err(|_| format!("{flag} takes a whole number, not {v:?}")),
+        None => Err(format!("{flag} takes a whole number")),
+    }
+}
+
+/// The first argument this command line would otherwise pass over in silence.
+fn unknown(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--log" | "--seconds" | "--interval" | "--driver" => {
+                args.next();
+            }
+            "--dump" | "--json" | "--no-hardware" | "--no-gpu" | "--no-pmic-adc" | "--no-elevate" | "--elevated" => {}
+            "--board-voltages" if cfg!(target_os = "linux") => {}
+            other => return Some(other),
+        }
+    }
+    None
 }
 
 /// `--driver`'s value: `Err` names a value that is not one.
@@ -125,9 +154,17 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let seconds: u64 =
-        value(args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(if logging.is_some() { 60 } else { 3 });
-    let interval: u64 = value(args, "--interval").and_then(|s| s.parse().ok()).unwrap_or(1000);
+    let numbers = unknown(args)
+        .map_or(Ok(()), |arg| Err(format!("Unknown option {arg:?}; --help lists them")))
+        .and_then(|()| number(args, "--seconds", if logging.is_some() { 60 } else { 3 }))
+        .and_then(|seconds| Ok((seconds, number(args, "--interval", 1000)?)));
+    let (seconds, interval) = match numbers {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "{e}");
+            return 2;
+        }
+    };
 
     match driver(args) {
         Err(e) => {
@@ -163,13 +200,18 @@ pub fn run(args: &[String]) -> i32 {
             }
         };
         let _ = writeln!(out, "Logging to {path} for {seconds} s…");
-        let end = Instant::now() + Duration::from_secs(seconds);
-        while Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        let duration = Duration::from_secs(seconds);
+        while started.elapsed() < duration && log.failure().is_none() {
+            std::thread::sleep(Duration::from_millis(200).min(duration - started.elapsed().min(duration)));
         }
         log.stop();
         let _ = writeln!(out, "Wrote {} rows.", log.rows());
         engine.stop();
+        if let Some(e) = log.failure() {
+            let _ = writeln!(std::io::stderr(), "Logging to {path} stopped early: {e}");
+            return 1;
+        }
         return 0;
     }
 
@@ -211,6 +253,20 @@ mod tests {
         assert_eq!(options(&v(&["--dump", "--driver", "pawnio"])).driver, Driver::PawnIo);
         assert_eq!(options(&v(&["--driver", "inpoutx64"])).driver, Driver::InpOut);
         assert!(driver(&v(&["--driver", "winring0"])).unwrap_err().contains("winring0"));
+    }
+
+    #[test]
+    fn a_mistyped_option_is_refused_rather_than_ignored() {
+        assert_eq!(unknown(&v(&["--dump", "--json", "--seconds", "2", "--driver", "auto"])), None);
+        assert_eq!(unknown(&v(&["--dump", "--jsn"])), Some("--jsn"));
+        assert_eq!(unknown(&v(&["--log", "a.csv", "b.csv"])), Some("b.csv"));
+        assert_eq!(number(&v(&["--seconds", "7"]), "--seconds", 3), Ok(7));
+        assert_eq!(number(&v(&["--dump"]), "--seconds", 3), Ok(3));
+        assert!(number(&v(&["--seconds", "-5"]), "--seconds", 3).is_err());
+        assert!(number(&v(&["--seconds"]), "--seconds", 3).is_err());
+        assert_eq!(run(&v(&["--dump", "--seconds", "soon"])), 2);
+        assert_eq!(run(&v(&["--dump", "--interval", "1s"])), 2);
+        assert_eq!(run(&v(&["--dump", "--what"])), 2);
     }
 
     #[test]
