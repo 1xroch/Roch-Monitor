@@ -327,7 +327,7 @@ impl MonitorApp {
             settings,
             search: String::new(),
             #[cfg(target_os = "linux")]
-            voltages_only: options.board_voltages,
+            voltages_only: crate::cli::wants_board_voltages(&std::env::args().collect::<Vec<_>>()),
             #[cfg(not(target_os = "linux"))]
             voltages_only: false,
             show_hidden: false,
@@ -831,25 +831,28 @@ impl MonitorApp {
                     if status == board_voltages::DISMISSED_STATUS
                         && ui
                             .add_enabled(self.logger.is_none(), egui::Button::new("Try again"))
-                            .on_hover_text("Request administrator access for the board voltage reader again")
+                            .on_hover_text("Request administrator access for the board sensor reader again")
                             .on_disabled_hover_text(
-                                "Stop the CSV log first so the new voltages can be included in the next log.",
+                                "Stop the CSV log first so the new readings can be included in the next log.",
                             )
                             .clicked()
                     {
-                        let (name, factory) = board_voltages::factory(&self.sys);
+                        let (name, factory) = board_voltages::factory(&self.sys, true);
                         self.engine.add_source(name, factory);
                     }
                 });
             }
         } else if ui
-            .add_enabled(self.logger.is_none(), egui::Button::new("Read board voltages"))
-            .on_hover_text("Request administrator access for the board voltage reader")
-            .on_disabled_hover_text("Stop the CSV log first so the new voltages can be included in the next log.")
+            .add_enabled(self.logger.is_none(), egui::Button::new("Read board sensors"))
+            .on_hover_text(format!(
+                "Request administrator access for the board's sensor chip. `{}`, run once, reads it from the start.",
+                roch_sensors::sources::setup::command("")
+            ))
+            .on_disabled_hover_text("Stop the CSV log first so the new readings can be included in the next log.")
             .clicked()
         {
             self.options.board_voltages = true;
-            let (name, factory) = board_voltages::factory(&self.sys);
+            let (name, factory) = board_voltages::factory(&self.sys, true);
             self.engine.add_source(name, factory);
         }
     }
@@ -1380,7 +1383,7 @@ impl MonitorApp {
         if reset {
             self.reset_stats();
         }
-        if escape && !self.search.is_empty() {
+        if escape && !self.search.is_empty() && !egui::Popup::is_any_open(ctx) {
             self.search.clear();
         }
     }
@@ -2075,6 +2078,28 @@ mod settings_tests {
             }],
             Modifiers::NONE,
         );
+        assert!(!h.app.settings_window.open);
+    }
+
+    #[test]
+    fn escape_closes_an_open_list_before_the_window() {
+        let escape = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        let list = egui::Id::unique("a colour picker");
+        egui::Popup::open_id(&h.ctx, list);
+        h.frame(escape(), Modifiers::NONE);
+        assert!(h.app.settings_window.open, "the picker takes this one");
+        egui::Popup::close_id(&h.ctx, list);
+        h.frame(escape(), Modifiers::NONE);
         assert!(!h.app.settings_window.open);
     }
 

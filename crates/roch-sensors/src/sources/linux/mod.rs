@@ -2,6 +2,7 @@
 
 pub mod board_voltages;
 mod cpu;
+pub mod gpu_registers;
 mod hwmon;
 mod io;
 pub mod setup;
@@ -39,7 +40,7 @@ pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
         add("Network", Box::new(|_| boxed(Some(io::Network::default()))));
     }
     if options.hardware && options.board_voltages && board_voltages::supported(sys) {
-        sources.push(board_voltages::factory(sys));
+        sources.push(board_voltages::factory(sys, options.board_may_ask));
     }
     sources
 }

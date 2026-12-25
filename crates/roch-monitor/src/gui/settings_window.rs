@@ -70,6 +70,8 @@ pub struct SettingsWindow {
     font_filter: String,
     editing_dark: Option<bool>,
     hex: BTreeMap<String, String>,
+    /// The scale picked while its slider is still held.
+    scale: Option<f32>,
     /// Whether the logon task exists, asked once when the Window page is first shown.
     startup: Option<bool>,
     startup_error: Option<String>,
@@ -84,6 +86,7 @@ impl Default for SettingsWindow {
             font_filter: String::new(),
             editing_dark: None,
             hex: BTreeMap::new(),
+            scale: None,
             startup: None,
             startup_error: None,
         }
@@ -150,7 +153,8 @@ impl SettingsWindow {
                 self.open = false;
                 return;
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Escape first closes a colour picker or list left open, which looks after itself.
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) {
                 self.open = false;
             }
             let palette = theme::pal(ui.ctx());
@@ -240,7 +244,7 @@ impl SettingsWindow {
                             Page::Appearance => self.appearance(ui, &mut settings.appearance),
                             Page::Colours => self.colours(ui, &mut settings.appearance),
                             Page::Text => self.text(ui, &mut settings.appearance),
-                            Page::Layout => Self::layout(ui, &mut settings.appearance),
+                            Page::Layout => self.layout(ui, &mut settings.appearance),
                             Page::Window => self.window(ui, settings, &info),
                             Page::Sensors => Self::sensors(ui, settings, &mut info, &mut outcome),
                         }
@@ -418,11 +422,18 @@ impl SettingsWindow {
         preview(ui, a, &palette);
     }
 
-    fn layout(ui: &mut Ui, a: &mut Appearance) {
+    fn layout(&mut self, ui: &mut Ui, a: &mut Appearance) {
         section(ui, "Scale");
-        let mut scale = a.ui_scale * 100.0;
-        if ui.add(egui::Slider::new(&mut scale, 75.0..=200.0).step_by(5.0).fixed_decimals(0).suffix("%")).changed() {
-            a.ui_scale = scale / 100.0;
+        let mut scale = self.scale.unwrap_or(a.ui_scale) * 100.0;
+        let slider = ui.add(egui::Slider::new(&mut scale, 75.0..=200.0).step_by(5.0).fixed_decimals(0).suffix("%"));
+        if slider.changed() {
+            self.scale = Some(scale / 100.0);
+        }
+        // Taken up when the slider is let go: scaling the window mid-drag moves the slider under the pointer.
+        if !slider.dragged()
+            && let Some(scale) = self.scale.take()
+        {
+            a.ui_scale = scale;
         }
         hint(ui, "Everything at once: text, buttons, spacing and graphs.");
         section(ui, "Rows and columns");
@@ -594,7 +605,14 @@ impl SettingsWindow {
         let mut dir = s.log_directory.clone().unwrap_or_else(|| info.log_directory.clone());
         ui.horizontal(|ui| {
             ui.label("Folder");
-            if ui.add(egui::TextEdit::singleline(&mut dir).desired_width(340.0)).changed() {
+            // What the two buttons need comes off first: at a larger scale the page is narrower.
+            let button = |text: &str| {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let text = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+                text.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+            };
+            let room = ui.available_width() - button("Open") - button("Default") - 2.0 * ui.spacing().button_padding.x;
+            if ui.add(egui::TextEdit::singleline(&mut dir).desired_width(room.clamp(80.0, 340.0))).changed() {
                 s.log_directory = Some(dir.clone()).filter(|d| !d.trim().is_empty());
             }
             if ui.button("Open").clicked() {

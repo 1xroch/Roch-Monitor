@@ -14,14 +14,21 @@ post_upgrade() {
   if [ -e /usr/local/bin/rochmonitor ]; then
     echo "Run 'sudo rochmonitor setup' once more so the password-free helper is this package's rochmonitor."
   fi
+  # 1.0.3 and earlier wrote the rule without the note of what it names, which the monitor now looks for.
+  if [ -e /etc/polkit-1/rules.d/49-rochmonitor.rules ] && [ ! -e /etc/rochmonitor-setup ]; then
+    echo "Run 'sudo rochmonitor setup' once more: this version then reads the board's sensors from the start."
+  fi
   return 0
 }
 
 post_remove() {
-  local rule=/etc/polkit-1/rules.d/49-rochmonitor.rules
-  if [ -e "$rule" ]; then
-    echo "Still in place: $rule. It names a program that is gone, so it no longer does anything."
-    echo "To remove it: sudo rm $rule"
+  local file left=
+  for file in /etc/polkit-1/rules.d/49-rochmonitor.rules /etc/rochmonitor-setup \
+    /etc/udev/rules.d/60-rochmonitor-cpu-power.rules; do
+    [ -e "$file" ] && left="$left $file"
+  done
+  if [ -n "$left" ]; then
+    echo "Setup's files are still in place. To remove them: sudo rm$left"
   fi
   return 0
 }

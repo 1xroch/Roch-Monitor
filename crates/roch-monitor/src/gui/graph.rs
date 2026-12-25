@@ -38,6 +38,16 @@ pub fn y_range(values: impl Iterator<Item = f32>) -> Option<(f32, f32)> {
     Some((lo - pad, hi + pad))
 }
 
+/// Decimals for the value axis: the sensor's own, and more where its labels are closer together
+/// than that, or a nearly flat line would read 5.7, 5.7, 5.6, 5.6 up the side.
+fn axis_decimals(own: u8, step: f32) -> usize {
+    let mut decimals = usize::from(own);
+    while decimals < 4 && step > 0.0 && 10f32.powi(-(decimals as i32)) > step {
+        decimals += 1;
+    }
+    decimals
+}
+
 /// Nearest reading to `target` within the visible window `[t0, ..]`, in O(log N) over sorted times.
 /// Between two readings there is always one; before the first or after the last, only as far as the
 /// readings there are apart, or `slack` seconds: further out nothing was measured.
@@ -169,8 +179,8 @@ fn chart(ui: &mut Ui, rect: Rect, members: &[&Series], now: f32, window: f32, p:
 
     // Grid: four bands up the value axis and along time; two up the axis on a short chart, where
     // five labels would sit on top of each other.
-    let decimals = members.first().map_or(0, |s| s.decimals).min(2);
     let bands = if plot.height() < 90.0 { 2 } else { 4 };
+    let decimals = axis_decimals(members.first().map_or(0, |s| s.decimals).min(2), (hi - lo) / bands as f32);
     for i in 0..=bands {
         let f = i as f32 / bands as f32;
         let y = plot.bottom() - f * plot.height();
@@ -178,9 +188,9 @@ fn chart(ui: &mut Ui, rect: Rect, members: &[&Series], now: f32, window: f32, p:
         let v = lo + f * (hi - lo);
         // The unit rides on the top label, where it cannot collide with the legend.
         let label = if i == bands && !members[0].unit.is_empty() {
-            format!("{v:.prec$} {}", members[0].unit, prec = decimals as usize)
+            format!("{v:.prec$} {}", members[0].unit, prec = decimals)
         } else {
-            format!("{v:.prec$}", prec = decimals as usize)
+            format!("{v:.prec$}", prec = decimals)
         };
         painter.text(
             pos2(plot.left() - 6.0, y),
@@ -268,6 +278,17 @@ mod tests {
         assert!(y_range([f32::NAN].into_iter()).is_none());
         let (lo, hi) = y_range([10.0f32, 20.0].into_iter()).unwrap();
         assert!(lo < 10.0 && hi > 20.0 && hi - lo < 12.0);
+    }
+
+    #[test]
+    fn a_nearly_flat_line_gets_labels_that_differ() {
+        // Virtual memory at 5.6 to 5.7 %: a step of 0.027.
+        assert_eq!(axis_decimals(1, 0.027), 2);
+        assert_eq!(axis_decimals(0, 0.5), 1);
+        // Room enough keeps the sensor's own.
+        assert_eq!(axis_decimals(1, 2.6), 1);
+        assert_eq!(axis_decimals(0, 152.0), 0);
+        assert_eq!(axis_decimals(1, 0.0), 1);
     }
 
     #[test]

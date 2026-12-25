@@ -289,6 +289,8 @@ pub struct Engine {
 /// The shortest interval the window offers; below this the bus mutexes are held more than they are
 /// free, which is unfair to every other tool on the machine.
 pub const MIN_INTERVAL_MS: u64 = 250;
+/// How much sooner than asked for a source's next tick may follow its warm-up sample.
+const WARMUP_SLACK: Duration = Duration::from_millis(50);
 
 impl Engine {
     /// Start one thread per factory. `history_capacity` is points kept per sensor for the graphs.
@@ -484,7 +486,9 @@ fn run_source(index: usize, factory: Factory, shared: &Shared) {
         let mut base = next;
         next += interval;
         let now = Instant::now();
-        if warm_until.take().is_some_and(|earliest| next < earliest) {
+        // Give or take what the polls themselves took, or a source that warms up for half the interval
+        // would miss its first tick by those few milliseconds.
+        if warm_until.take().is_some_and(|earliest| next + WARMUP_SLACK < earliest) {
             base = next;
             next += interval;
         }
@@ -591,7 +595,7 @@ mod tests {
         let times = polled.clone();
         let mut engine = Engine::start(
             vec![("warming".into(), Box::new(move |_: &mut Batch| Some(Box::new(Warming(times)) as Box<dyn Source>)))],
-            1100,
+            1000,
             16,
         );
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -602,7 +606,7 @@ mod tests {
         let polled = polled.lock().unwrap();
         let after = |i: usize| polled[i].duration_since(polled[0]).as_millis();
         assert!((500..1000).contains(&after(1)), "the early sample came after {} ms", after(1));
-        assert!((1090..1500).contains(&after(2)), "the next tick came after {} ms, not on the schedule", after(2));
+        assert!((990..1400).contains(&after(2)), "the next tick came after {} ms, not on the schedule", after(2));
     }
 
     #[test]

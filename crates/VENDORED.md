@@ -10,6 +10,11 @@ method table ends before calling into it (the RX 7900 launch driver crashed it),
 ADL, ADLX's slow sample is kept for 10 seconds when only shared memory or the intake needs it, and an
 RX 7900's thermal throttling reads 0 while its hot spot is under 90 °C.
 
+`roch-nvidia` and `roch-core` got the same edits in both when NVIDIA cards were added on Linux: the driver's
+Linux libraries are loaded, the card's fan speeds come from NVAPI's client fan coolers there, and the
+temperature registers can be read by a helper that runs as root (`read_registers`,
+`private::is_temperature_register`).
+
 They are copied rather than referenced so this repository builds on its own. Roch Monitor calls only
 their read paths: `GpuBackend::initialize`, `devices`, `capabilities`, `read_telemetry` and
 `measure_extra_clocks`. None of the setters is reachable from `roch-sensors`.

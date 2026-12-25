@@ -28,6 +28,10 @@ fn entry(args: &[String]) -> i32 {
         return roch_sensors::sources::board_voltages::serve();
     }
     #[cfg(target_os = "linux")]
+    if args == [roch_sensors::sources::gpu_registers::HELPER_ARG] {
+        return roch_sensors::sources::gpu_registers::serve();
+    }
+    #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == "setup") {
         return roch_sensors::sources::setup::run(&args[1..]);
     }

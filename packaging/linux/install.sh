@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Roch Monitor for the current user: the binary to ~/.local/bin/rochmonitor, the launcher
 # entry and its icon. Nothing runs as root here; the monitor runs as your normal user and asks for
-# administrator access (pkexec) only when you choose Voltages > Read board voltages. Works from the
+# administrator access (pkexec) only when you choose Read board sensors. Works from the
 # release tarball (everything beside this script) and from the repository after
 # `cargo build --release --locked -p roch-monitor`; or pass the binary.
 set -eu

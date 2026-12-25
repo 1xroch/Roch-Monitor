@@ -1,9 +1,10 @@
-//! `rochmonitor setup`: stop asking for the password when the board voltages are read.
+//! `rochmonitor setup`: stop asking for the password for the readings only root can take.
 //!
-//! Without it **Voltages → Read board voltages** starts its root helper through `pkexec`, and the
-//! desktop asks for a password each time. Setup writes a polkit rule that lets the person who
-//! ran it start exactly one program, with exactly the helper argument, from their own active
-//! session, without a password. The program has to be one nobody but root can change, or the rule
+//! Those are the board's own sensors (`board_voltages`), which without setup start their root helper
+//! through `pkexec` when **Voltages → Read board sensors** is chosen, with a password each time, and an
+//! NVIDIA card's hot spot and memory chip temperatures (`gpu_registers`), which without it are not
+//! read. Setup writes a polkit rule that lets the person who ran it start exactly one program, with
+//! exactly either helper argument, from their own active session, without a password. The program has to be one nobody but root can change, or the rule
 //! would hand out root:
 //!
 //! * installed by a package (`/usr/bin/rochmonitor`): it already is, so the rule names it, and an
@@ -12,9 +13,13 @@
 //!   it to [`INSTALLED`], root-owned, and the rule names the copy. The window uses the copy only
 //!   while it is this same build, so after an update it asks again until setup is run again.
 //!
-//! The trade: anything running as you can then start the helper silently and do what it allows,
-//! which is reading the board's Super I/O voltage inputs through the ISA ports (see
-//! `board_voltages`). It writes no setting.
+//! The rules folder is readable only by root, so setup also leaves a [`RECORD_FILE`] anyone can read,
+//! saying which program the rule names and for whom. With it a monitor knows that a helper will start
+//! without a prompt, and starts it by itself.
+//!
+//! The trade: anything running as you can then start the helpers silently and do what they allow,
+//! which is reading the board's Super I/O inputs through the ISA ports and the card's temperature
+//! registers. They write no setting.
 //!
 //! `rochmonitor setup --cpu-power` is separate, and needs no helper: the kernel publishes the
 //! processor's energy counter in a file only root can open, and this hands that one file to the
@@ -27,19 +32,22 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
-use super::board_voltages::HELPER_ARG;
+use super::{board_voltages, gpu_registers};
 
 /// The root-owned copy setup installs for a program that is not already root-owned.
 pub const INSTALLED: &str = "/usr/local/bin/rochmonitor";
 /// The polkit rule that lets its owner start the helper without a password.
 pub const RULE_FILE: &str = "/etc/polkit-1/rules.d/49-rochmonitor.rules";
+/// What the rule names, where anyone can read it.
+const RECORD_FILE: &str = "/etc/rochmonitor-setup";
 
 /// The udev rule that hands the energy counters to one user, at every boot.
 const POWER_RULE_FILE: &str = "/etc/udev/rules.d/60-rochmonitor-cpu-power.rules";
 const POWERCAP: &str = "/sys/class/powercap";
 
 const USAGE: &str = "\
-rochmonitor setup              stop asking for the password for the board voltages (run it with sudo)
+rochmonitor setup              let you read the board's sensors and an NVIDIA card's hot spot and memory
+                               chip temperatures without a password (run it with sudo)
 rochmonitor setup --cpu-power  let you read the processor's power, which the kernel keeps to root (with sudo)
 rochmonitor setup --status     say what is set up, and whether this build will use it
 rochmonitor setup --show       what setup would change, without changing it
@@ -65,6 +73,29 @@ pub fn command(flags: &str) -> String {
 pub fn helper_program() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     Ok(if root_protected(&exe) || !installed_matches(&exe) { exe } else { PathBuf::from(INSTALLED) })
+}
+
+/// The record for the program and the user a rule names.
+fn record_text(program: &str, uid: u32) -> String {
+    format!(
+        "# Written by `rochmonitor setup`: the program {RULE_FILE} lets a user start, and the user's number.\n\
+         {uid} {program}\n"
+    )
+}
+
+/// The program a record says `uid` may start.
+fn recorded(record: &str, uid: u32) -> Option<&str> {
+    let (user, program) = record.lines().find(|line| !line.starts_with('#'))?.split_once(' ')?;
+    (user.parse() == Ok(uid)).then_some(program)
+}
+
+/// Whether a helper starts without a password prompt: setup was run for this user, and by the build
+/// that would be started.
+pub fn helper_ready() -> bool {
+    let Ok(record) = std::fs::read_to_string(RECORD_FILE) else { return false };
+    // SAFETY: getuid only returns the caller's user ID.
+    let uid = unsafe { libc::getuid() };
+    recorded(&record, uid).is_some_and(|program| helper_program().is_ok_and(|p| p == Path::new(program)))
 }
 
 /// Root-owned and writable by nobody else: the file, and every folder above it, since whoever can
@@ -166,16 +197,19 @@ fn plain_path(path: &str) -> bool {
 fn rule_text(user: &str, program: &str) -> String {
     format!(
         "// Written by `rochmonitor setup` for {user}; `sudo rochmonitor setup --undo` removes it.\n\
-         // Lets {user} start Roch Monitor's board voltage helper without a password: only {program}, which\n\
-         // nobody but root can change, only with {HELPER_ARG}, and only from an active local session.\n\
+         // Lets {user} start Roch Monitor's sensor helpers without a password: only {program}, which nobody\n\
+         // but root can change, only with these two arguments, and only from an active local session.\n\
          polkit.addRule(function (action, subject) {{\n\
          \x20   if (action.id == \"org.freedesktop.policykit.exec\" &&\n\
          \x20       action.lookup(\"program\") == \"{program}\" &&\n\
-         \x20       action.lookup(\"command_line\") == \"{program} {HELPER_ARG}\" &&\n\
+         \x20       (action.lookup(\"command_line\") == \"{program} {board}\" ||\n\
+         \x20        action.lookup(\"command_line\") == \"{program} {gpu}\") &&\n\
          \x20       subject.user == \"{user}\" && subject.local && subject.active) {{\n\
          \x20       return polkit.Result.YES;\n\
          \x20   }}\n\
-         }});\n"
+         }});\n",
+        board = board_voltages::HELPER_ARG,
+        gpu = gpu_registers::HELPER_ARG,
     )
 }
 
@@ -243,7 +277,7 @@ fn install_power() -> i32 {
     }
     println!("Wrote {POWER_RULE_FILE}: {user} can now read the processor's energy counters.");
     println!("Anything running as {user} can read them too. Restart Roch Monitor to see the package power.");
-    println!("`sudo rochmonitor setup --undo` removes it.");
+    println!("`{}` removes it.", command(" --undo"));
     0
 }
 
@@ -255,8 +289,11 @@ fn show() -> i32 {
         }
         _ => println!("  copy this program to {INSTALLED}, owned by root and writable only by root"),
     }
-    println!("  write {RULE_FILE}, letting you start that program as the helper ({HELPER_ARG}) without a password");
-    println!("Anything running as you could then read the board voltages without asking; it writes no setting.");
+    println!("  write {RULE_FILE}, letting you start that program as one of its two helpers without a password:");
+    println!("    {} reads the board's sensors", board_voltages::HELPER_ARG);
+    println!("    {} reads an NVIDIA card's hot spot and memory chips", gpu_registers::HELPER_ARG);
+    println!("  write {RECORD_FILE}, which says so where you can read it");
+    println!("Anything running as you could then take those readings without asking; they change no setting.");
     println!("Setup --cpu-power would:");
     println!("  write {POWER_RULE_FILE}, giving you the energy counters under {POWERCAP}, now and at every boot");
     println!("Anything running as you could then read the processor's power; nothing can be written through it.");
@@ -267,13 +304,15 @@ fn install() -> i32 {
     if !require_root("") {
         return 1;
     }
-    let Some(user) = invoking_user().filter(|u| plain_name(u)) else {
+    let Some((user, uid)) = invoking_user().filter(|u| plain_name(u)).and_then(|u| uid_of(&u).map(|uid| (u, uid)))
+    else {
         eprintln!("Could not tell who this is for: run it through sudo or pkexec rather than as root directly.");
         return 1;
     };
-    match install_files(&user) {
+    match install_files(&user, uid) {
         Ok((program, copied)) => {
-            println!("Wrote {RULE_FILE}. Reading the board voltages will no longer ask {user} for a password.");
+            println!("Wrote {RULE_FILE}. Reading the board's sensors will no longer ask {user} for a password,");
+            println!("and Roch Monitor now starts with them, and with an NVIDIA card's hot spot and memory chips.");
             if copied {
                 println!(
                     "It names the copy at {program}: after updating Roch Monitor, run setup again from the new build by its full path (for a home install, `sudo ~/.local/bin/rochmonitor setup`), since a bare `sudo rochmonitor` finds this copy first."
@@ -285,7 +324,7 @@ fn install() -> i32 {
             if let Some(note) = stale_copy_note(same_file(&exe, Path::new(INSTALLED)), home_build(&user).as_deref()) {
                 println!("{note}");
             }
-            println!("`sudo rochmonitor setup --undo` removes it.");
+            println!("`{}` removes it.", command(" --undo"));
             0
         }
         Err(error) => {
@@ -393,6 +432,7 @@ fn stale_copy_note(run_as_copy: bool, home_build: Option<&Path>) -> Option<Strin
 /// there, and removing a file is atomic.
 fn withdraw_copy() {
     let _ = std::fs::remove_file(INSTALLED);
+    let _ = std::fs::remove_file(RECORD_FILE);
     match std::fs::read_to_string(RULE_FILE) {
         Ok(rule) if !rule_names_copy(&rule) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -408,7 +448,7 @@ fn rule_names_copy(rule: &str) -> bool {
 }
 
 /// The program the rule names, and whether it is setup's own copy (to be redone after an update).
-fn install_files(user: &str) -> Result<(String, bool), String> {
+fn install_files(user: &str, uid: u32) -> Result<(String, bool), String> {
     let exe = std::env::current_exe().map_err(|e| format!("could not find this program: {e}"))?;
     let (program, copied) = match plan(root_protected(&exe), same_file(&exe, Path::new(INSTALLED))) {
         Plan::InPlace { remove_copy } => {
@@ -447,6 +487,8 @@ fn install_files(user: &str) -> Result<(String, bool), String> {
         return Err(format!("{program} cannot be named in a polkit rule"));
     }
     put(Path::new(RULE_FILE), rule_text(user, &program).as_bytes(), 0o644)?;
+    // Last: it says the rule is there.
+    put(Path::new(RECORD_FILE), record_text(&program, uid).as_bytes(), 0o644)?;
     Ok((program, copied))
 }
 
@@ -473,44 +515,45 @@ fn status() -> i32 {
 }
 
 fn board_status() -> i32 {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let installed = Path::new(INSTALLED).exists();
+    // As root through sudo, whoever ran that is the one being asked about.
+    // SAFETY: getuid only returns the caller's user ID.
+    let uid = invoking_user().and_then(|user| uid_of(&user)).unwrap_or_else(|| unsafe { libc::getuid() });
     // The rules folder is readable only by root and polkit, so as yourself the rule cannot be seen.
     let rule = match std::fs::metadata(RULE_FILE) {
         Ok(_) => Some(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     };
-    if root_protected(&exe) {
-        match rule {
-            Some(true) => println!("Set up: {RULE_FILE} is in place."),
-            Some(false) => println!("Not set up: it asks for a password each time. Run `sudo rochmonitor setup`."),
-            None => println!("{RULE_FILE} is readable only by root; `sudo rochmonitor setup --status` shows it."),
-        }
-        println!(
-            "{} is root-owned, so with the rule in place it starts without asking, updates included.",
-            exe.display()
-        );
-        return 0;
-    }
-    match (installed, rule) {
-        (false, Some(false)) => println!("Not set up: it asks for a password each time."),
-        (true, Some(true)) => println!("Set up: {INSTALLED} and {RULE_FILE} are in place."),
-        (true, None) => println!("Set up: {INSTALLED} is in place ({RULE_FILE} is readable only by root)."),
-        (false, _) => println!("Not set up: {INSTALLED} is missing. Run `sudo rochmonitor setup`."),
-        (true, Some(false)) => println!("Partly set up: {RULE_FILE} is missing. Run `sudo rochmonitor setup` again."),
-    }
-    if installed {
-        if installed_matches(&exe) {
-            println!("This build matches the installed copy, so it starts without asking.");
-        } else {
-            println!(
-                "This build differs from the installed copy, so it asks. Run `sudo {} setup` to update it.",
-                exe.display()
-            );
-        }
-    }
+    let record = std::fs::read_to_string(RECORD_FILE).ok();
+    let program = helper_program().unwrap_or_default();
+    println!(
+        "Board sensors, and an NVIDIA card's hot spot and memory chips: {}",
+        state(record.as_deref(), rule, uid, &program)
+    );
     0
+}
+
+/// What `--status` says for `uid`, whose helper would be `program`. `rule` is whether the polkit rule is
+/// there, `None` where that cannot be seen; the record is written with it and says what it names.
+fn state(record: Option<&str>, rule: Option<bool>, uid: u32, program: &Path) -> String {
+    let again = command("");
+    let Some(record) = record else {
+        return if rule == Some(true) {
+            format!("set up by an earlier version. Run `{again}` once more so this one uses it.")
+        } else {
+            format!("not set up, so the board's sensors ask for a password each time. Run `{again}`.")
+        };
+    };
+    if rule == Some(false) {
+        return format!("partly set up: {RULE_FILE} is missing. Run `{again}` again.");
+    }
+    match recorded(record, uid) {
+        None => format!("set up for another user. `{again}` sets them up for you instead."),
+        Some(named) if Path::new(named) != program => {
+            format!("set up for {named}, which this build differs from, so it asks. Run `{again}` to update it.")
+        }
+        Some(named) => format!("set up; {named} reads them without a password."),
+    }
 }
 
 fn undo() -> i32 {
@@ -526,7 +569,7 @@ fn undo() -> i32 {
             }
         }
     }
-    for path in [RULE_FILE, INSTALLED, POWER_RULE_FILE] {
+    for path in [RECORD_FILE, RULE_FILE, INSTALLED, POWER_RULE_FILE] {
         match std::fs::remove_file(path) {
             Ok(()) => println!("Removed {path}"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -544,12 +587,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_status_follows_the_record_and_the_rule() {
+        let program = Path::new(INSTALLED);
+        let record = record_text(INSTALLED, 1000);
+        // As yourself, the rule cannot be seen.
+        assert!(state(Some(&record), None, 1000, program).starts_with("set up; "));
+        assert!(state(Some(&record), Some(true), 1000, program).starts_with("set up; "));
+        assert!(state(Some(&record), Some(false), 1000, program).starts_with("partly set up"));
+        assert!(state(Some(&record), None, 1001, program).starts_with("set up for another user"));
+        assert!(state(Some(&record), None, 1000, Path::new("/home/a/rochmonitor")).contains("differs"));
+        assert!(state(None, None, 1000, program).starts_with("not set up"));
+        assert!(state(None, Some(true), 1000, program).starts_with("set up by an earlier version"));
+    }
+
+    #[test]
     fn the_rule_names_only_one_program_for_one_user() {
         let rule = rule_text("local", "/usr/bin/rochmonitor");
-        assert!(rule.contains("action.lookup(\"command_line\") == \"/usr/bin/rochmonitor --board-voltage-helper\""));
+        for argument in ["--board-voltage-helper", "--gpu-temperature-helper"] {
+            assert!(rule.contains(&format!("action.lookup(\"command_line\") == \"/usr/bin/rochmonitor {argument}\"")));
+        }
+        assert_eq!(rule.matches("command_line").count(), 2);
         assert!(rule.contains("action.lookup(\"program\") == \"/usr/bin/rochmonitor\""));
         assert!(rule.contains("subject.user == \"local\" && subject.local && subject.active"));
         assert!(!rule.contains(".local/bin"));
+    }
+
+    #[test]
+    fn the_record_is_only_for_the_user_it_names() {
+        let record = record_text(INSTALLED, 1000);
+        assert_eq!(recorded(&record, 1000), Some(INSTALLED));
+        assert_eq!(recorded(&record, 1001), None);
+        for not_one in ["", "# only a comment\n", "1000\n", "x /usr/bin/rochmonitor\n"] {
+            assert_eq!(recorded(not_one, 1000), None, "{not_one:?}");
+        }
     }
 
     #[test]

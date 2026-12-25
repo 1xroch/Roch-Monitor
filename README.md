@@ -1,4 +1,4 @@
-# Roch Monitor 1.0.3
+# Roch Monitor 1.1.0
 
 [![CI](https://github.com/1xroch/Roch-Monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/1xroch/Roch-Monitor/actions/workflows/ci.yml)
 
@@ -6,20 +6,20 @@ A read-only hardware monitor for Windows and Linux showing live **current, minim
 
 It combines **Roch Viewer**'s board/SMBus/MCHBAR sensor transports, **Roch GPU**'s native NVIDIA/AMD/Intel backends, and HWiNFO-style per-core temperatures, clocks, VIDs, and effective clocks. No settings are ever modified; MSRs are read-only.
 
+## What's new in 1.1.0
+
+- **NVIDIA cards on Linux:** clocks, voltages, power, load, fans, memory and PCIe through NVIDIA's own driver, with an RTX 50 card's hot spot and memory chip temperatures once `sudo ~/.local/bin/rochmonitor setup` has been run.
+- **Gigabyte X870 AORUS TACHYON ICE on Linux:** the board's temperatures, voltages and fans, which no kernel driver reads.
+- **CPU power on Linux:** `sudo ~/.local/bin/rochmonitor setup --cpu-power` lets you see it without running the window as root.
+- **MSI X299 PRO on Linux:** the board's sensors have their proper names and scales.
+- **Fixes:** on Wayland the window no longer closes when the mouse is unplugged or switched away by a KVM, graphs of steady readings no longer repeat a label on the axis, and the Scale slider no longer runs away from the mouse.
+
 ## What's new in 1.0.3
 
 - **Much lower idle CPU use with Radeon cards:** video memory comes from a faster driver call. On an RX 7900 XT with AMD's launch driver the window went from about 11 % of one core to under 1 %.
 - **Intel X299 (Core X):** package and DRAM power, the mesh clock, and the MSI X299 PRO's voltages, temperatures and fans.
 - **Opens where you closed it** (Windows), with a switch in Settings.
 - **Fixes:** Start with Windows hides the window in the tray again, a crash with AMD's December 2022 driver, a false thermal throttling reading on RX 7900 cards, and processor load rows that could swap names.
-
-
-## What's new in 1.0.2
-
-- **Cleaner top bar:** removed the redundant `Roch Monitor` label above the CPU name.
-- **Sensor & GPU backend audit:** verified full motherboard, CPU, DIMM, and GPU sensor coverage and synced vendored GPU crates with Roch GPU 1.1.7.
-- **Faster launch & lower footprint:** pre-boot engine/driver/font startup, eliminated duplicate first-frame rebuilds and UI-thread PawnIO reloads, deferred tray setup past frame 1, faster initial rate-counter warmup, and a smaller release binary.
-- **Repo links:** updated GitHub links and packaging URLs to `1xroch/Roch-Monitor`.
 
 ## Install
 
@@ -32,9 +32,9 @@ It combines **Roch Viewer**'s board/SMBus/MCHBAR sensor transports, **Roch GPU**
 | --- | --- | --- |
 | **System** | Physical/virtual memory used, available, load | Physical memory, swap, commit (`/proc/meminfo`) |
 | **CPU** | Per-core temps, clocks, VIDs, per-thread effective clocks, package/IA power, throttling flags (PawnIO MSRs + MCHBAR; AMD Ryzen 9000 SMU PM table, SVI3 rails, C0/C1/CC6 residency, PPT/TDC/EDC) | Per-thread load, cpufreq clocks, hwmon temps, powercap package power (the kernel keeps it to root: `sudo ~/.local/bin/rochmonitor setup --cpu-power` lets you read it) |
-| **Motherboard** | Temps, voltages (Vcore, SA, DRAM, AUX, +12V/+5V/+3.3V), fans & duty (Nuvoton NCT668x/NCT679x, ITE, ASUS EC) | Kernel hwmon temps, fans, voltages, currents, power (load the chip's driver first where nothing does: `nct6775` on most ASUS, ASRock and MSI boards, `it87` on most Gigabyte ones); optional root collector for Gigabyte Z890 AORUS TACHYON ICE board rails (`sudo ~/.local/bin/rochmonitor setup` removes password prompts) |
+| **Motherboard** | Temps, voltages (Vcore, SA, DRAM, AUX, +12V/+5V/+3.3V), fans & duty (Nuvoton NCT668x/NCT679x, ITE, ASUS EC) | Kernel hwmon temps, fans, voltages, currents, power (load the chip's driver first where nothing does: `nct6775` on most ASUS, ASRock and MSI boards, `it87` on most Gigabyte ones); optional root collector for the board's own chip on Gigabyte Z890 AORUS TACHYON ICE (rails) and X870 AORUS TACHYON ICE (temperatures, rails and fans), where no kernel driver knows it (`sudo ~/.local/bin/rochmonitor setup` removes password prompts) |
 | **Memory & DIMMs** | Data rate, MCLK, UCLK (MCHBAR); DDR4 thermal sensors; DDR5 SPD hub temps & PMIC VDD/VDDQ/VPP/VIN/LDO/power (SMBus) | Supported DDR4/DDR5 hwmon temperature sensors |
-| **GPUs** | Temps, voltages, clocks, load, power, rail currents, fans, VRAM, PCIe link, limiters (NVIDIA NVAPI/NVML, AMD ADL/ADLX, Intel IGCL) | Full AMD telemetry (`amdgpu`) and hwmon readings for other GPUs |
+| **GPUs** | Temps, voltages, clocks, load, power, rail currents, fans, VRAM, PCIe link, limiters (NVIDIA NVAPI/NVML, AMD ADL/ADLX, Intel IGCL) | Full AMD telemetry (`amdgpu`); NVIDIA through its own driver (NVAPI/NVML), with an RTX 50 card's hot spot and memory chip temperatures once `sudo ~/.local/bin/rochmonitor setup` has been run, as the driver keeps those to root; hwmon readings for other GPUs |
 | **Drives & Network** | NVMe/SATA temps, activity, read/write rates; adapter throughput & totals | NVMe/SATA hwmon temps, disk rates/activity; interface rates & totals |
 | **Hardware errors** | Windows WHEA events since boot | — |
 
@@ -56,6 +56,8 @@ RochMonitor.exe --log out.csv --seconds 600
 RochMonitor.exe --minimized               # start in Windows tray
 RochMonitor.exe --help
 ```
+
+On Linux the program is `rochmonitor`, and `rochmonitor setup --status` says what is set up.
 
 ## Windows prerequisites
 

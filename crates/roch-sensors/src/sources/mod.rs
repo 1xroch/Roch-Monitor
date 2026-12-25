@@ -44,6 +44,9 @@ pub struct Options {
     pub hardware: bool,
     #[cfg(target_os = "linux")]
     pub board_voltages: bool,
+    /// Whether starting the board's helper may ask for a password: it was asked for by name.
+    #[cfg(target_os = "linux")]
+    pub board_may_ask: bool,
     /// Which kernel driver those go through.
     pub driver: crate::hw::Driver,
     pub gpu: bool,
@@ -60,6 +63,8 @@ impl Default for Options {
             hardware: true,
             #[cfg(target_os = "linux")]
             board_voltages: false,
+            #[cfg(target_os = "linux")]
+            board_may_ask: false,
             driver: crate::hw::Driver::Auto,
             gpu: true,
             drives: true,
@@ -226,4 +231,4 @@ pub fn factories(sys: &SystemInfo, options: Options) -> Vec<(String, Factory)> {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{board_voltages, factories, setup};
+pub use linux::{board_voltages, factories, gpu_registers, setup};

@@ -45,10 +45,10 @@ administrator rights; everything else works without either.
 #[cfg(not(windows))]
 pub const HELP: &str = "Roch Monitor — read-only hardware monitoring
 
-  RochMonitor                        open the desktop window
-  RochMonitor --dump [options]       print a sensor report
-  RochMonitor --log FILE [options]   write a CSV log
-  RochMonitor --help | --version
+  rochmonitor                        open the desktop window
+  rochmonitor --dump [options]       print a sensor report
+  rochmonitor --log FILE [options]   write a CSV log
+  rochmonitor --help | --version
 
 Options for --dump and --log:
   --seconds N        duration (default 3 for --dump, 60 for --log)
@@ -56,17 +56,17 @@ Options for --dump and --log:
   --json             print the report as JSON
   --no-hardware      skip CPU power, CPU temperatures, board and DIMM sensors
   --no-gpu           skip graphics sensors
-  --board-voltages   read board rails on the supported Z890 Tachyon ICE (asks for access)
+  --board-voltages   read the board's sensors on a Gigabyte Z890 or X870 TACHYON ICE (asks for access)
 
 Window options:
   --settings [PAGE]  open Settings at appearance, colours, text, layout, window or sensors
-  --board-voltages   request board voltage readings at startup
+  --board-voltages   read the board's sensors from the start, and open on the voltages
 
 Setup, run once:
-  sudo RochMonitor setup              stop asking for the password for the board voltages
-                                      (installs a root-owned copy and a polkit rule)
-  sudo RochMonitor setup --cpu-power  show CPU package power, which the kernel keeps to root
-  RochMonitor setup --status | --show,  sudo RochMonitor setup --undo
+  sudo rochmonitor setup              read the board's sensors and an NVIDIA card's hot spot and memory
+                                      chips without a password (a root-owned copy and a polkit rule)
+  sudo rochmonitor setup --cpu-power  show CPU package power, which the kernel keeps to root
+  rochmonitor setup --status | --show,  sudo rochmonitor setup --undo
 
 Readings come from Linux kernel drivers via /proc and /sys.
 ";
@@ -125,11 +125,19 @@ pub fn driver(args: &[String]) -> Result<Driver, String> {
     }
 }
 
+/// Whether the board's sensors were asked for by name. Once `setup` has been run they are read anyway.
+#[cfg(target_os = "linux")]
+pub fn wants_board_voltages(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--board-voltages")
+}
+
 pub fn options(args: &[String]) -> Options {
     Options {
         hardware: !args.iter().any(|a| a == "--no-hardware"),
         #[cfg(target_os = "linux")]
-        board_voltages: args.iter().any(|a| a == "--board-voltages"),
+        board_voltages: wants_board_voltages(args) || roch_sensors::sources::setup::helper_ready(),
+        #[cfg(target_os = "linux")]
+        board_may_ask: wants_board_voltages(args),
         driver: driver(args).unwrap_or_default(),
         gpu: !args.iter().any(|a| a == "--no-gpu"),
         pmic_adc: !args.iter().any(|a| a == "--no-pmic-adc"),

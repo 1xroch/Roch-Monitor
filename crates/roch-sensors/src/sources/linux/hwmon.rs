@@ -7,7 +7,7 @@ use crate::model::{DeviceInfo, DeviceKind, Group, SensorInfo};
 use crate::sources::Options;
 use crate::system::{SystemInfo, cpu_device};
 
-use super::{io, number, paths, text};
+use super::{board_voltages, io, number, paths, text};
 
 pub(super) struct Hwmon {
     status: String,
@@ -174,6 +174,10 @@ const NO_BOARD_DRIVER: &str = " No driver for the motherboard's sensor chip is l
      temperatures are missing: try `sudo modprobe nct6775` (most ASUS, ASRock and MSI boards) or `sudo modprobe it87` \
      (most Gigabyte ones), then restart Roch Monitor.";
 
+/// The kernel has no driver for these boards' chip; Roch Monitor reads it itself, when asked to.
+const ASK_FOR_BOARD: &str = " The kernel has no driver for this motherboard's sensor chip. Roch Monitor reads it with \
+     administrator access: Voltages, then Read board sensors (--board-voltages on the command line).";
+
 impl Hwmon {
     pub(super) fn detect(sys: &SystemInfo, options: Options, out: &mut Batch) -> Option<Self> {
         let drives = if options.drives { io::drives() } else { Vec::new() };
@@ -245,6 +249,8 @@ impl Hwmon {
         }
         let board = chips.iter().any(|chip| {
             chip.device.kind == DeviceKind::Board
+                // Batteries, USB-C ports and USB power supplies have voltages or fans too.
+                && !["/power_supply/", "/usb"].iter().any(|other| chip.device.id.contains(other))
                 && chip.readings.iter().any(|r| matches!(r.channel.group, Group::Fans | Group::Voltages))
         });
         let mut status = match chips.len() {
@@ -252,7 +258,11 @@ impl Hwmon {
             n => format!("{n} hwmon devices."),
         };
         if options.hardware && !board {
-            status.push_str(NO_BOARD_DRIVER);
+            if !board_voltages::supported(sys) {
+                status.push_str(NO_BOARD_DRIVER);
+            } else if !options.board_voltages {
+                status.push_str(ASK_FOR_BOARD);
+            }
         }
         Some(Self { chips, status })
     }

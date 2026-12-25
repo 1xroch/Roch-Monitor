@@ -1,4 +1,5 @@
-//! Optional ITE voltage readings for the Z890 Tachyon ICE, using Roch Viewer's confirmed rail map.
+//! Optional readings from the ITE Super I/O of the two Gigabyte TACHYON ICE boards, using the maps
+//! confirmed on them. The kernel has no driver for these chips.
 //! The privileged subprocess publishes fixed-size samples. It accepts no register requests.
 
 use std::fs::{File, OpenOptions};
@@ -18,9 +19,7 @@ use super::{paths, text};
 pub const HELPER_ARG: &str = "--board-voltage-helper";
 pub const SOURCE_NAME: &str = "Board voltages";
 pub const DISMISSED_STATUS: &str = "Administrator authorization was dismissed.";
-const BOARD: &str = "Z890 AORUS TACHYON ICE";
 const VIEWER_ISA_LOCK: &str = ".rochviewer-Global_Access_ISABUS.HTP.Method.lock";
-const FRAME_SIZE: usize = RAILS.len() + 1;
 
 const PRIMARY: Chip = Chip { id: 0x8696, port: 0x2e, base: 0x0a40, name: "IT8696E", step: 0.012 };
 const SECONDARY: Chip = Chip { id: 0x8695, port: 0x4e, base: 0x0b10, name: "IT87952E", step: 0.0109 };
@@ -33,45 +32,143 @@ struct Chip {
     step: f64,
 }
 
-struct Rail {
+/// A board whose map has been confirmed on the board itself.
+struct Board {
+    product: &'static str,
+    /// Its chips, for the device's detail line.
+    chips: &'static str,
+    inputs: &'static [Input],
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    /// The board's resistor divider ahead of the input, 1.0 for none.
+    Volts(f64),
+    Celsius,
+    /// A tachometer count, whose high byte is in this other register.
+    Tach(u8),
+}
+
+struct Input {
+    /// Its key under the board, the same as the Windows build gives it.
     key: &'static str,
     name: &'static str,
     chip: &'static Chip,
     register: u8,
-    /// The board's resistor divider ahead of the input, 1.0 for none.
-    divider: f64,
+    kind: Kind,
     range: (f64, f64),
     /// Where the register and divider come from, for the reading's source line.
     basis: &'static str,
 }
 
-const fn rail(key: &'static str, name: &'static str, chip: &'static Chip, register: u8, range: (f64, f64)) -> Rail {
-    Rail { key, name, chip, register, divider: 1.0, range, basis: "Roch Viewer ITE map" }
+const fn rail(key: &'static str, name: &'static str, chip: &'static Chip, register: u8, range: (f64, f64)) -> Input {
+    Input { key, name, chip, register, kind: Kind::Volts(1.0), range, basis: "Roch Viewer ITE map" }
 }
 
 /// A supply rail. The IT8696E's 0x21-0x23 and 0x27/0x28/0x2F inputs and dividers are Gigabyte's
-/// usual ITE wiring and match the X870 TACHYON's map for this same chip. The ATX tolerance band
-/// keeps a rail hidden if this board wires that input differently.
-const fn supply(key: &'static str, name: &'static str, register: u8, divider: f64, range: (f64, f64)) -> Rail {
-    Rail { key, name, chip: &PRIMARY, register, divider, range, basis: "Gigabyte ITE supply wiring" }
+/// usual ITE wiring, the same on both boards. The ATX tolerance band keeps a rail hidden if a board
+/// wires that input differently.
+const fn supply(key: &'static str, name: &'static str, register: u8, divider: f64, range: (f64, f64)) -> Input {
+    Input {
+        key,
+        name,
+        chip: &PRIMARY,
+        register,
+        kind: Kind::Volts(divider),
+        range,
+        basis: "Gigabyte ITE supply wiring",
+    }
 }
 
-const RAILS: [Rail; 11] = [
-    rail("vcore", "Vcore", &PRIMARY, 0x20, (0.4, 1.8)),
-    rail("sa", "VCCSA (System Agent)", &PRIMARY, 0x26, (0.6, 1.7)),
-    rail("vnnaon", "CPU VNNAON", &PRIMARY, 0x25, (0.4, 1.4)),
-    rail("vdd2", "VDD2 (IMC VDD)", &SECONDARY, 0x21, (0.9, 1.6)),
-    rail("vccio", "VCCIO", &SECONDARY, 0x24, (0.8, 1.8)),
-    supply("12v", "+12V", 0x22, 6.0, (10.8, 13.2)),
-    supply("5v", "+5V", 0x23, 2.5, (4.5, 5.5)),
-    supply("3v3", "+3.3V", 0x21, 1.65, (3.0, 3.6)),
-    supply("3vsb", "3VSB", 0x27, 2.0, (3.0, 3.6)),
-    supply("vbat", "VBAT (CMOS battery)", 0x28, 2.0, (2.0, 3.6)),
-    supply("avcc3", "AVCC3", 0x2F, 2.0, (3.0, 3.6)),
+const fn thermistor(key: &'static str, name: &'static str, register: u8) -> Input {
+    Input {
+        key,
+        name,
+        chip: &PRIMARY,
+        register,
+        kind: Kind::Celsius,
+        range: (1.0, 125.0),
+        basis: "Roch Viewer ITE map",
+    }
+}
+
+/// A fan header. One with nothing on it reads 0xFFFF and stays hidden.
+const fn fan(key: &'static str, name: &'static str, low: u8, high: u8) -> Input {
+    Input {
+        key,
+        name,
+        chip: &PRIMARY,
+        register: low,
+        kind: Kind::Tach(high),
+        range: (0.0, 25_000.0),
+        basis: "Roch Viewer ITE map",
+    }
+}
+
+const BOARDS: [Board; 2] = [
+    Board {
+        product: "Z890 AORUS TACHYON ICE",
+        chips: "ITE IT8696E + IT87952E",
+        inputs: &[
+            rail("volt/vcore", "Vcore", &PRIMARY, 0x20, (0.4, 1.8)),
+            rail("volt/sa", "VCCSA (System Agent)", &PRIMARY, 0x26, (0.6, 1.7)),
+            rail("volt/vnnaon", "CPU VNNAON", &PRIMARY, 0x25, (0.4, 1.4)),
+            rail("volt/vdd2", "VDD2 (IMC VDD)", &SECONDARY, 0x21, (0.9, 1.6)),
+            rail("volt/vccio", "VCCIO", &SECONDARY, 0x24, (0.8, 1.8)),
+            supply("volt/12v", "+12V", 0x22, 6.0, (10.8, 13.2)),
+            supply("volt/5v", "+5V", 0x23, 2.5, (4.5, 5.5)),
+            supply("volt/3v3", "+3.3V", 0x21, 1.65, (3.0, 3.6)),
+            supply("volt/3vsb", "3VSB", 0x27, 2.0, (3.0, 3.6)),
+            supply("volt/vbat", "VBAT (CMOS battery)", 0x28, 2.0, (2.0, 3.6)),
+            supply("volt/avcc3", "AVCC3", 0x2F, 2.0, (3.0, 3.6)),
+        ],
+    },
+    // The same first chip with AMD's rails on its inputs; `superio::ite_x870_tachyon` says how each
+    // was confirmed.
+    Board {
+        product: "X870 AORUS TACHYON ICE",
+        chips: "ITE IT8696E",
+        inputs: &[
+            thermistor("temp/system", "System 1", 0x29),
+            thermistor("temp/pch", "PCH", 0x2A),
+            thermistor("temp/cpu", "CPU", 0x2B),
+            thermistor("temp/pciex16", "PCIEX16", 0x2C),
+            thermistor("temp/vrm", "VRM MOS", 0x2D),
+            rail("volt/vcore", "Vcore", &PRIMARY, 0x20, (0.3, 1.8)),
+            rail("volt/vcore_soc", "CPU VCORE SoC", &PRIMARY, 0x24, (0.6, 1.5)),
+            rail("volt/vcore_misc", "CPU VCORE MISC", &PRIMARY, 0x25, (0.6, 1.5)),
+            rail("volt/vddio", "CPU VDDIO_MEM", &PRIMARY, 0x26, (0.9, 1.8)),
+            supply("volt/12v", "+12V", 0x22, 6.0, (10.8, 13.2)),
+            supply("volt/5v", "+5V", 0x23, 2.5, (4.5, 5.5)),
+            supply("volt/3v3", "+3.3V", 0x21, 1.65, (3.0, 3.6)),
+            supply("volt/3vsb", "3VSB", 0x27, 2.0, (3.0, 3.6)),
+            supply("volt/vbat", "VBAT (CMOS battery)", 0x28, 2.0, (2.0, 3.6)),
+            supply("volt/avcc3", "AVCC3", 0x2F, 2.0, (3.0, 3.6)),
+            fan("fan/cpu", "CPU Fan", 0x0D, 0x18),
+            fan("fan/sys1", "System Fan 1", 0x0E, 0x19),
+            fan("fan/sys2", "System Fan 2", 0x0F, 0x1A),
+            fan("fan/sys3", "System Fan 3", 0x80, 0x81),
+            fan("fan/cpu_opt", "CPU_OPT", 0x82, 0x83),
+            fan("fan/fan6", "Fan 6", 0x84, 0x85),
+        ],
+    },
 ];
 
+impl Board {
+    fn named(product: &str) -> Option<&'static Board> {
+        BOARDS.iter().find(|board| product.trim().eq_ignore_ascii_case(board.product))
+    }
+
+    /// A sample: its status letter, then each input's low and high byte.
+    fn frame(&self, status: u8) -> Vec<u8> {
+        let mut frame = vec![0; 1 + 2 * self.inputs.len()];
+        frame[0] = status;
+        frame
+    }
+}
+
 pub fn supported(sys: &SystemInfo) -> bool {
-    sys.smbios.board_product.eq_ignore_ascii_case(BOARD)
+    Board::named(&sys.smbios.board_product).is_some()
 }
 
 pub fn kernel_owns_superio() -> bool {
@@ -80,9 +177,10 @@ pub fn kernel_owns_superio() -> bool {
         .any(|path| text(path.join("name")).is_some_and(|name| name.starts_with("it8") || name.starts_with("nct6")))
 }
 
-pub fn factory(sys: &SystemInfo) -> (String, Factory) {
+/// `may_ask`: whether starting it may put a password prompt up, in a terminal too.
+pub fn factory(sys: &SystemInfo, may_ask: bool) -> (String, Factory) {
     let sys = sys.clone();
-    (SOURCE_NAME.to_owned(), Box::new(move |batch| super::boxed(BoardVoltages::start(&sys, batch))))
+    (SOURCE_NAME.to_owned(), Box::new(move |batch| super::boxed(BoardVoltages::start(&sys, may_ask, batch))))
 }
 
 /// Where Roch Viewer, run by `uid`, keeps its Super I/O lock: that user's runtime folder, or /tmp
@@ -115,22 +213,23 @@ fn desktop_uid_from(euid: u32, pkexec_uid: Option<String>, sudo_uid: Option<Stri
 }
 
 struct BoardVoltages {
+    board: &'static Board,
     device: DeviceInfo,
     child: Option<Child>,
     output: ChildStdout,
-    frame: [u8; FRAME_SIZE],
+    frame: Vec<u8>,
     filled: usize,
-    seen: [bool; RAILS.len()],
+    seen: Vec<bool>,
     status: &'static str,
 }
 
 impl BoardVoltages {
-    fn start(sys: &SystemInfo, out: &mut Batch) -> Option<Self> {
+    fn start(sys: &SystemInfo, may_ask: bool, out: &mut Batch) -> Option<Self> {
         if kernel_owns_superio() {
             out.status("A kernel driver owns the Super I/O. See the kernel sensor readings.");
             return None;
         }
-        match Self::launch(sys) {
+        match Self::launch(sys, may_ask) {
             Ok(source) => Some(source),
             Err(error) => {
                 out.status(format!("Could not start the board voltage helper: {error}"));
@@ -139,7 +238,9 @@ impl BoardVoltages {
         }
     }
 
-    fn launch(sys: &SystemInfo) -> io::Result<Self> {
+    fn launch(sys: &SystemInfo, may_ask: bool) -> io::Result<Self> {
+        let board = Board::named(&sys.smbios.board_product)
+            .ok_or_else(|| io::Error::other("there is no confirmed map for this board"))?;
         // Create the shared lock as the desktop user's (chowned to them when this runs as root
         // under sudo). The helper only opens it and takes a flock.
         open_lock(desktop_uid(), true)?;
@@ -152,7 +253,12 @@ impl BoardVoltages {
             Command::new(exe)
         } else {
             let mut command = Command::new("/usr/bin/pkexec");
-            command.env_remove("SHELL").arg(exe);
+            command.env_remove("SHELL");
+            if !may_ask {
+                // Setup's rule is for someone at the machine: over SSH, pkexec would ask in the terminal.
+                command.arg("--disable-internal-agent");
+            }
+            command.arg(exe);
             command
         };
         let mut child = command.arg(HELPER_ARG).stdin(Stdio::inherit()).stdout(Stdio::piped()).spawn()?;
@@ -166,36 +272,34 @@ impl BoardVoltages {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
-            device: DeviceInfo::new("board", DeviceKind::Board, sys.board_name()).detail("ITE IT8696E + IT87952E"),
+            board,
+            device: DeviceInfo::new("board", DeviceKind::Board, sys.board_name()).detail(board.chips),
             child: Some(child),
             output,
-            frame: [0; FRAME_SIZE],
+            frame: board.frame(0),
             filled: 0,
-            seen: [false; RAILS.len()],
+            seen: vec![false; board.inputs.len()],
             status: "Waiting for administrator authorization.",
         })
     }
 
     fn sample(&mut self, out: &mut Batch) {
         self.status = match self.frame[0] {
-            b'S' => "Live board rails from the ITE Super I/O. Hover a rail for its register.",
+            b'S' => "Live board sensors from the ITE Super I/O. Hover one for its register.",
             b'B' => "Super I/O bus in use. Waiting for the next sample.",
-            b'K' => "A kernel driver took ownership of the Super I/O. Raw voltage readings stopped.",
+            b'K' => "A kernel driver took ownership of the Super I/O. Raw readings stopped.",
             b'I' => "The confirmed ITE chips did not answer at their expected ports.",
-            b'E' => "The board voltage helper could not access the I/O ports or shared lock.",
-            _ => "The board voltage helper sent an invalid sample.",
+            b'E' => "The board sensor helper could not access the I/O ports or shared lock.",
+            _ => "The board sensor helper sent an invalid sample.",
         };
         let mut any_visible = false;
-        for (index, rail) in RAILS.iter().enumerate() {
-            let value = if self.frame[0] == b'S' { rail.decode(self.frame[index + 1]) } else { None };
+        for (index, input) in self.board.inputs.iter().enumerate() {
+            let raw = [self.frame[1 + 2 * index], self.frame[2 + 2 * index]];
+            let value = if self.frame[0] == b'S' { input.decode(raw) } else { None };
             self.seen[index] |= value.is_some();
             if self.seen[index] {
                 any_visible = true;
-                let divider = if rail.divider == 1.0 { String::new() } else { format!(" ×{}", rail.divider) };
-                let info =
-                    SensorInfo::new(&self.device.id, format!("volt/{}", rail.key), Group::Voltages, rail.name, "V", 3)
-                        .source(format!("{} 0x{:02X}{divider} · {}", rail.chip.name, rail.register, rail.basis));
-                out.put(&info, value.unwrap_or(f64::NAN));
+                out.put(&input.info(&self.device.id), value.unwrap_or(f64::NAN));
             }
         }
         if any_visible {
@@ -210,7 +314,7 @@ impl Source for BoardVoltages {
     }
 
     fn poll(&mut self, out: &mut Batch) {
-        let mut latest_frame: Option<[u8; FRAME_SIZE]> = None;
+        let mut latest_frame: Option<Vec<u8>> = None;
         loop {
             match self.output.read(&mut self.frame[self.filled..]) {
                 Ok(0) => {
@@ -233,10 +337,10 @@ impl Source for BoardVoltages {
                 }
                 Ok(read) => {
                     self.filled += read;
-                    if self.filled == FRAME_SIZE {
+                    if self.filled == self.frame.len() {
                         // Drain all queued frames and emit only the latest one so intervals > 1 s
                         // do not push multiple readings with identical timestamps.
-                        latest_frame = Some(self.frame);
+                        latest_frame = Some(self.frame.clone());
                         self.filled = 0;
                     }
                 }
@@ -276,10 +380,32 @@ impl Drop for BoardVoltages {
     }
 }
 
-impl Rail {
-    fn decode(&self, raw: u8) -> Option<f64> {
-        let volts = f64::from(raw) * self.chip.step * self.divider;
-        (self.range.0..=self.range.1).contains(&volts).then_some(volts)
+/// ITE's 1.35 MHz tachometer clock over two pulses a revolution, on a 16-bit count.
+const TACH_CLOCK: f64 = 1_350_000.0;
+
+impl Input {
+    fn decode(&self, raw: [u8; 2]) -> Option<f64> {
+        let value = match self.kind {
+            Kind::Volts(divider) => f64::from(raw[0]) * self.chip.step * divider,
+            Kind::Celsius => f64::from(raw[0]),
+            Kind::Tach(_) => match u16::from_le_bytes(raw) {
+                // Stopped, or nothing on the header: too slow to count reads all ones.
+                0 | u16::MAX => return None,
+                count => (TACH_CLOCK / (2.0 * f64::from(count))).round(),
+            },
+        };
+        (self.range.0..=self.range.1).contains(&value).then_some(value)
+    }
+
+    fn info(&self, device: &str) -> SensorInfo {
+        let (group, unit, decimals, how) = match self.kind {
+            Kind::Volts(1.0) => (Group::Voltages, "V", 3, String::new()),
+            Kind::Volts(divider) => (Group::Voltages, "V", 3, format!(" ×{divider}")),
+            Kind::Celsius => (Group::Temperatures, "°C", 1, String::new()),
+            Kind::Tach(high) => (Group::Fans, "RPM", 0, format!("/0x{high:02X}")),
+        };
+        SensorInfo::new(device, self.key, group, self.name, unit, decimals)
+            .source(format!("{} 0x{:02X}{how} · {}", self.chip.name, self.register, self.basis))
     }
 }
 
@@ -350,10 +476,10 @@ impl Chip {
     }
 }
 
-fn publish(io: &File, lock: &File, out: &mut impl Write) -> io::Result<()> {
+fn publish(board: &Board, io: &File, lock: &File, out: &mut impl Write) -> io::Result<()> {
     let mut identified = None;
     loop {
-        let mut frame = [0; FRAME_SIZE];
+        let mut frame = board.frame(0);
         if kernel_owns_superio() {
             frame[0] = b'K';
         } else if lock.try_lock().is_ok() {
@@ -361,16 +487,22 @@ fn publish(io: &File, lock: &File, out: &mut impl Write) -> io::Result<()> {
                 let (primary, secondary) = match identified {
                     Some(chips) => chips,
                     None => {
-                        let chips = (PRIMARY.matches(io)?, SECONDARY.matches(io)?);
+                        // The second chip is only looked for on a board that has one.
+                        let second = board.inputs.iter().any(|input| input.chip.id == SECONDARY.id);
+                        let chips = (PRIMARY.matches(io)?, second && SECONDARY.matches(io)?);
                         identified = Some(chips);
                         chips
                     }
                 };
                 frame[0] = if primary || secondary { b'S' } else { b'I' };
-                for (index, rail) in RAILS.iter().enumerate() {
-                    let present = if rail.chip.id == PRIMARY.id { primary } else { secondary };
+                for (index, input) in board.inputs.iter().enumerate() {
+                    let present = if input.chip.id == PRIMARY.id { primary } else { secondary };
                     if present {
-                        frame[index + 1] = read_register(io, rail.chip.base + 5, rail.register)?;
+                        let port = input.chip.base + 5;
+                        frame[1 + 2 * index] = read_register(io, port, input.register)?;
+                        if let Kind::Tach(high) = input.kind {
+                            frame[2 + 2 * index] = read_register(io, port, high)?;
+                        }
                     }
                 }
                 Ok(())
@@ -393,30 +525,27 @@ fn publish(io: &File, lock: &File, out: &mut impl Write) -> io::Result<()> {
 
 /// Entry point for the isolated, board-specific collector. All selectors and ports are constants.
 pub fn serve() -> i32 {
-    if !crate::hw::is_elevated()
-        || !text("/sys/class/dmi/id/board_name").is_some_and(|name| name.eq_ignore_ascii_case(BOARD))
-    {
+    if !crate::hw::is_elevated() {
         return 1;
     }
+    let Some(board) = text("/sys/class/dmi/id/board_name").as_deref().and_then(Board::named) else {
+        return 1;
+    };
     let uid = desktop_uid();
     let mut stdout = io::stdout().lock();
     if kernel_owns_superio() {
-        let mut frame = [0; FRAME_SIZE];
-        frame[0] = b'K';
-        let _ = stdout.write_all(&frame);
+        let _ = stdout.write_all(&board.frame(b'K'));
         return 0;
     }
     let result = open_lock(uid, false)
         .and_then(|lock| OpenOptions::new().read(true).write(true).open("/dev/port").map(|io| (lock, io)));
     match result {
         Ok((lock, io)) => {
-            let _ = publish(&io, &lock, &mut stdout);
+            let _ = publish(board, &io, &lock, &mut stdout);
             0
         }
         Err(_) => {
-            let mut frame = [0; FRAME_SIZE];
-            frame[0] = b'E';
-            let _ = stdout.write_all(&frame);
+            let _ = stdout.write_all(&board.frame(b'E'));
             1
         }
     }
@@ -426,15 +555,45 @@ pub fn serve() -> i32 {
 mod tests {
     use super::*;
 
+    fn input(board: &str, key: &str) -> &'static Input {
+        Board::named(board).unwrap().inputs.iter().find(|input| input.key == key).unwrap()
+    }
+
     #[test]
     fn the_two_ite_chips_use_their_validated_voltage_steps() {
-        assert!((RAILS[1].decode(109).unwrap() - 1.308).abs() < 1e-9);
-        assert!((RAILS[3].decode(101).unwrap() - 1.1009).abs() < 1e-9);
-        // 168 counts behind the 6:1 divider, as the X870 TACHYON's IT8696E reads its +12V.
-        assert!((RAILS[5].decode(168).unwrap() - 12.096).abs() < 1e-9);
-        for rail in &RAILS {
-            assert_eq!(rail.decode(0), None);
-            assert_eq!(rail.decode(255), None);
+        let z890 = |key, raw| input("Z890 AORUS TACHYON ICE", key).decode([raw, 0]).unwrap();
+        assert!((z890("volt/sa", 109) - 1.308).abs() < 1e-9);
+        assert!((z890("volt/vdd2", 101) - 1.1009).abs() < 1e-9);
+        assert!((z890("volt/12v", 168) - 12.096).abs() < 1e-9);
+        for input in BOARDS.iter().flat_map(|board| board.inputs) {
+            assert_eq!(input.decode([0, 0]), None, "{}", input.name);
+            assert_eq!(input.decode([255, 255]), None, "{}", input.name);
+        }
+    }
+
+    #[test]
+    fn the_x870_board_decodes_to_what_hwinfo_showed_for_the_same_counts() {
+        let x870 = |key, raw| input(" x870 aorus tachyon ice ", key).decode(raw).unwrap();
+        for (key, raw, shown) in [
+            ("volt/12v", 168, 12.096),
+            ("volt/vcore_soc", 106, 1.272),
+            ("volt/vcore_misc", 93, 1.116),
+            ("volt/vddio", 119, 1.428),
+            ("temp/pciex16", 34, 34.0),
+        ] {
+            assert!((x870(key, [raw, 0]) - shown).abs() < 1e-9, "{key}");
+        }
+        assert_eq!(x870("fan/cpu_opt", 187u16.to_le_bytes()), 3610.0);
+        assert_eq!(x870("fan/cpu", 433u16.to_le_bytes()), 1559.0);
+        assert!(Board::named("X870E AORUS MASTER").is_none(), "a map is only its own board's");
+    }
+
+    #[test]
+    fn a_board_names_each_reading_once() {
+        for board in &BOARDS {
+            let keys: std::collections::BTreeSet<_> = board.inputs.iter().map(|input| input.key).collect();
+            assert_eq!(keys.len(), board.inputs.len(), "{}", board.product);
+            assert_eq!(board.frame(b'S').len(), 1 + 2 * board.inputs.len());
         }
     }
 
