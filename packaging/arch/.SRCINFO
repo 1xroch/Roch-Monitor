@@ -1,6 +1,6 @@
 pkgbase = roch-monitor-bin
 	pkgdesc = Live hardware sensors in one window: CPU, memory, board, GPUs, drives and network
-	pkgver = 1.0.3
+	pkgver = 1.1.0
 	pkgrel = 1
 	url = https://github.com/1xroch/Roch-Monitor
 	install = roch-monitor.install
@@ -23,7 +23,7 @@ pkgbase = roch-monitor-bin
 	conflicts = roch-monitor
 	options = !debug
 	options = !strip
-	source = RochMonitor-1.0.3-linux-x86_64.tar.gz::https://github.com/1xroch/Roch-Monitor/releases/download/v1.0.3/RochMonitor-1.0.3-linux-x86_64.tar.gz
-	sha256sums = 0f37174390e287e6439ad46bc1c72cd8483c31267191b796161f85177ab04e3d
+	source = RochMonitor-1.1.0-linux-x86_64.tar.gz::https://github.com/1xroch/Roch-Monitor/releases/download/v1.1.0/RochMonitor-1.1.0-linux-x86_64.tar.gz
+	sha256sums = 9298bf6e609da951a85b87ff2fae2743a0c83677a337088a5359f8c8e3e142d7
 
 pkgname = roch-monitor-bin
