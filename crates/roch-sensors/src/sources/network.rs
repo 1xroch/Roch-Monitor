@@ -23,7 +23,7 @@ pub struct Interface {
 /// A link speed in bits per second as megabits, or `None` for the NDIS_LINK_SPEED_UNKNOWN (all
 /// ones) an adapter reports when it cannot tell, and for zero.
 pub fn link_mbps(bits_per_second: u64) -> Option<f64> {
-    (bits_per_second != 0 && bits_per_second != u64::MAX).then(|| bits_per_second as f64 / 1_000_000.0)
+    (bits_per_second != 0 && bits_per_second != u64::MAX).then_some(bits_per_second as f64 / 1_000_000.0)
 }
 
 #[cfg(windows)]

@@ -199,7 +199,7 @@ impl Source for Power {
                         .checked_sub(previous)
                         .or_else(|| package.range.checked_sub(previous)?.checked_add(current))?;
                     let seconds = now.duration_since(before).as_secs_f64();
-                    let watts = (seconds > 0.0).then(|| micros as f64 / 1e6 / seconds)?;
+                    let watts = (seconds > 0.0).then_some(micros as f64 / 1e6 / seconds)?;
                     (0.0..=MAX_PACKAGE_WATTS).contains(&watts).then_some(watts)
                 })
                 .unwrap_or(f64::NAN);
